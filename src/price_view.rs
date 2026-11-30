@@ -221,7 +221,7 @@ pub fn deliver(api: &dyn Api, chat_id: i64, scans: &Mutex<Scans>, scan: Scan, no
         send_or_log(api.send(chat_id, &report, None), chat_id);
         return;
     }
-    let png = render::overview_png(&scan);
+    let png = render::overview_png(&scan, &render::View::default());
     let (caption, rest) = overview_caption(&scan);
     let key = scans.lock().unwrap().add(scan.clone(), now);
     let kb = keyboard(&scan, key, None);

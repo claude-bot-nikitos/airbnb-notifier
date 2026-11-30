@@ -171,7 +171,7 @@ pub fn prices(path: &Path, args: &[&str], save_dir: &Path, out: &mut dyn Write) 
         let all = save_dir.join(format!("{}-all.png", crate::price_view::file_stem(&scan)));
         files.push((
             stem.with_extension("png"),
-            crate::render::overview_png(&scan),
+            crate::render::overview_png(&scan, &crate::render::View::default()),
         ));
         files.push((all, crate::render::matrix_png(&scan)));
     }
