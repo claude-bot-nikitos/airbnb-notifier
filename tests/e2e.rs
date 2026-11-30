@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -547,5 +548,173 @@ fn diagnostics_from_the_chat() {
     tg.wait_message(mark, ME, "No search #9");
     tg.user_says(ME, "/test");
     tg.wait_message(mark, ME, "Usage: /test");
+    bot.stop();
+}
+
+/// Next month (so stays are in the future) as (year, month, english name).
+fn next_month() -> (i64, u32, &'static str) {
+    const NAMES: [&str; 12] = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    let today = airbnb_notifier::util::today();
+    let (y, m, _) =
+        airbnb_notifier::airbnb::parse_date(&airbnb_notifier::airbnb::date_string(today)).unwrap();
+    let (y, m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    (y, m, NAMES[m as usize - 1])
+}
+
+#[test]
+fn flexible_search_alerts_with_free_stays() {
+    let dir = temp_dir("flexible");
+    let tg = FakeTelegram::start();
+    let airbnb = FakeAirbnb::start(&[1, 2], 10);
+    let config = write_config(&dir, &tg, &airbnb);
+    let bot = Running::start(&config);
+    let (y, m, name) = next_month();
+    let mon = &[
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][m as usize - 1];
+    let link = format!(
+        "https://www.airbnb.com/s/Barcelona/homes?adults=2&date_picker_type=flexible_dates\
+         &flexible_trip_dates%5B%5D={name}&flexible_trip_lengths%5B%5D=one_week"
+    );
+
+    let mark = tg.calls().len();
+    tg.user_says(ME, &link);
+    tg.wait_message(mark, ME, &format!("Flexible search: {mon} {y} · 7 nights"));
+    tg.wait_message(mark, ME, "2 listing(s) saved. Flexible search");
+
+    // New listing 7: booked from the 10th, so only check-ins 1–3 fit a week.
+    // New listing 8: fully booked → no alert.
+    let days = |from: u32| -> HashSet<String> {
+        (from..=31)
+            .map(|d| format!("{y:04}-{m:02}-{d:02}"))
+            .collect()
+    };
+    airbnb.booked_days.lock().unwrap().insert(7, days(10));
+    airbnb.booked.lock().unwrap().insert(8);
+    airbnb.add(7);
+    airbnb.add(8);
+    let mark = tg.calls().len();
+    tg.user_says(ME, "/check");
+    let (_, photo) = tg.wait_for(mark, "photo for 7", |m, b| {
+        m == "sendPhoto" && text(b).contains("/rooms/7")
+    });
+    let caption = text(&photo);
+    assert!(caption.contains("📅 <b>Free stays</b>"), "{caption}");
+    assert!(
+        caption.contains(&format!("7 nights: {mon} 1–3")),
+        "{caption}"
+    );
+    let button = photo["reply_markup"]["inline_keyboard"][0][0]["url"]
+        .as_str()
+        .unwrap();
+    assert!(
+        button.ends_with(&format!(
+            "/rooms/7?adults=2&check_in={y:04}-{m:02}-01&check_out={y:04}-{m:02}-08"
+        )),
+        "{button}"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(photos_to(&tg, mark, ME).len(), 1, "8 has no free week");
+    // Calendars were asked for the month plus the next one.
+    let vars: Vec<Value> = airbnb
+        .calendar_requests()
+        .iter()
+        .map(|r| serde_json::from_str(&r.query("variables").unwrap()).unwrap())
+        .collect();
+    assert!(
+        vars.iter()
+            .all(|v| v["request"]["count"] == 2 && v["request"]["month"] == m)
+    );
+
+    // Change the stay length; /test shows each listing's free stays.
+    let mark = tg.calls().len();
+    tg.user_says(ME, "/nights 1 2 3");
+    tg.wait_message(mark, ME, &format!("now looks for: {mon} {y} · 2–3 nights"));
+    tg.user_says(ME, "/test 1");
+    let report = tg.wait_message(mark, ME, "📅 Flexible:");
+    let body = text(&report);
+    assert!(
+        body.contains(&format!("📅 Flexible: {mon} {y} · 2–3 nights")),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            ">Flat 7</a> — FREE 2 nights: {mon} 1–8; 3 nights: {mon} 1–7"
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains(">Flat 8</a> — BOOKED (no free stay of"),
+        "{body}"
+    );
+    assert!(body.contains("🟢 free stays found"), "{body}");
+    assert!(
+        body.contains(&format!(
+            "check_in={y:04}-{m:02}-01&amp;check_out={y:04}-{m:02}-03"
+        )),
+        "{body}"
+    );
+
+    // /selftest uses the flexible check too.
+    let mark = tg.calls().len();
+    tg.user_says(ME, "/selftest");
+    let report = tg.wait_message(mark, ME, "All good.");
+    assert!(text(&report).contains("free stays"), "{report}");
+    bot.stop();
+}
+
+#[test]
+fn upgrading_keeps_searches_and_explains_flexible_ones() {
+    let dir = temp_dir("upgrade");
+    let tg = FakeTelegram::start();
+    let airbnb = FakeAirbnb::start(&[1, 2], 10);
+    let config = write_config(&dir, &tg, &airbnb);
+    let (_, _, month) = next_month();
+    // searches.json as the previous version left it.
+    std::fs::write(
+        dir.join("searches.json"),
+        format!(
+            r#"{{"next_id":5,"searches":[
+              {{"id":3,"chat_id":{ME},"name":"Imperia","url":"{LINK}","initialized":true,
+                "seen":[1,2],"schema":2,"interval_minutes":3}},
+              {{"id":4,"chat_id":{ME},"name":"Poblenou","initialized":true,"seen":[1,2],"schema":2,
+                "url":"https://www.airbnb.es/s/Poblenou--Barcelona/homes?adults=4&date_picker_type=flexible_dates&flexible_trip_dates%5B%5D={month}&flexible_trip_lengths%5B%5D=one_week"}}]}}"#
+        ),
+    )
+    .unwrap();
+    let bot = Running::start(&config);
+    let notice = tg.wait_message(0, ME, "is a flexible search");
+    assert!(text(&notice).contains("#4 Poblenou</b>"), "{notice}");
+    assert!(text(&notice).contains("/nights 4"), "{notice}");
+    wait_until(|| {
+        std::fs::read_to_string(dir.join("searches.json"))
+            .is_ok_and(|s| s.matches("\"schema\": 3").count() == 2)
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let calls = tg.calls();
+    let notices = calls
+        .iter()
+        .filter(|(_, b)| text(b).contains("is a flexible search"))
+        .count();
+    assert_eq!(notices, 1, "only the flexible search, only once");
+    assert!(photos_to(&tg, 0, ME).is_empty(), "no burst of alerts");
+    // Settings survived.
+    let mark = tg.calls().len();
+    tg.user_says(ME, "/list");
+    tg.wait_message(mark, ME, "#3 Imperia</b>");
+    tg.wait_message(mark, ME, "every 3 min");
     bot.stop();
 }

@@ -39,6 +39,24 @@ For a search with dates, a listing is alerted only when all three hold:
   alerted about that disappears (booked) for at least 30 minutes and then
   returns (a cancellation) is alerted again as **🔁 Available again**.
 
+### Flexible searches ("a week in December")
+
+Links with flexible dates (`date_picker_type=flexible_dates`, e.g. *a week in
+December*) work too. The bot reads the months and trip length from the link
+(weekend = 2 nights, week = 7, month = 28). For every new or returning listing
+it fetches the calendar and works out **every** bookable stay: each check-in
+day in those months, each length, with the same rules as above. A listing is
+alerted only if at least one stay fits, and the alert lists them:
+
+```
+📅 Free stays (calendar checked just now):
+  7 nights: Dec 1–3, 11–24
+```
+
+The button opens the first free stay. `/nights <id> 5 15` looks for any length
+from 5 to 15 nights instead, and `/nights <id> default` goes back to the link's.
+`/nights` is set per search, like `/every`.
+
 Each alert has a **🔗 Open in Airbnb** button that opens the listing with your
 dates and guests filled in.
 
@@ -57,6 +75,7 @@ short links. It follows short links until it reaches the search URL.
 | `/list` | your searches, each with ⏸ Pause / ✏️ Rename / 🗑 Delete buttons |
 | `/check` | check all your searches now |
 | `/every <id> <minutes>` | how often to check this search (2–1440, or `default`) |
+| `/nights <id> <min> [max]` | flexible searches: stay lengths to look for (1–60, or `default`) |
 | `/test <id>` | every result of the search right now: 🟢 free · 🔴 listed but booked · ⚪ other dates only |
 | `/selftest` | check that Airbnb access and calendar checks work from the Pi |
 | `/rename <id> <name>` | rename a search |

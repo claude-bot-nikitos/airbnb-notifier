@@ -30,6 +30,11 @@ pub fn now_ts() -> i64 {
         .unwrap_or(0)
 }
 
+/// Today's day number (days since 1970-01-01, UTC).
+pub fn today() -> i64 {
+    now_ts().div_euclid(86_400)
+}
+
 /// Pseudo-random number in `0..n` (no need for a real RNG here).
 pub fn jitter(n: u64) -> u64 {
     if n == 0 {

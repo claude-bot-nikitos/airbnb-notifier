@@ -38,8 +38,27 @@ pub struct Alert {
     /// It was alerted before, went missing, and is back.
     pub again: bool,
     /// `Some(true)`: calendar confirms the stay; `Some(false)`: the check
-    /// failed; `None`: the search has no fixed dates to check.
+    /// failed; `None`: the search has no dates to check.
     pub verified: Option<bool>,
+    /// Flexible searches: every bookable (check-in day, nights).
+    pub windows: Vec<(i64, u32)>,
+}
+
+/// Calendar results for the candidates of one check.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Checks {
+    pub verdicts: HashMap<u64, Verdict>,
+    /// Flexible searches: the bookable stays found for each listing.
+    pub windows: HashMap<u64, Vec<(i64, u32)>>,
+}
+
+impl From<HashMap<u64, Verdict>> for Checks {
+    fn from(verdicts: HashMap<u64, Verdict>) -> Checks {
+        Checks {
+            verdicts,
+            windows: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -54,12 +73,16 @@ pub enum Outcome {
         exact: usize,
         /// Listings Airbnb offers only for other dates.
         other_dates: usize,
+        /// Flexible searches: what is looked for, e.g. "Dec 2026 · 7 nights".
+        flexible: Option<String>,
     },
     New {
         chat_id: i64,
         name: String,
         url: String,
         alerts: Vec<Alert>,
+        /// Sent before the alerts, e.g. after an upgrade.
+        notice: Option<String>,
     },
     Failed {
         chat_id: i64,
@@ -74,6 +97,7 @@ pub enum Outcome {
         name: String,
         url: String,
         alerts: Vec<Alert>,
+        notice: Option<String>,
     },
 }
 
@@ -89,8 +113,29 @@ fn alert_kind(s: &Search, id: u64, now: i64) -> Option<bool> {
     }
 }
 
+/// Searches saved before this version of `seen` are re-baselined silently.
+const REBASELINE_BELOW: u32 = 2;
+
 fn baselining(s: &Search) -> bool {
-    !s.initialized || s.schema < SCHEMA
+    !s.initialized || s.schema < REBASELINE_BELOW
+}
+
+/// One-time message for flexible searches saved by a version that did not
+/// check their calendars.
+fn upgrade_notice(s: &Search) -> Option<String> {
+    if !s.initialized || s.schema >= SCHEMA {
+        return None;
+    }
+    let flex = s.flex(crate::util::today())?;
+    Some(format!(
+        "ℹ️ <b>#{} {}</b> is a flexible search: {}. From now on I check each new listing's \
+         calendar and alert only if a stay like that is free, listing the free dates. \
+         Change the length with /nights {} <i>min</i> <i>max</i>.",
+        s.id,
+        esc(&s.name),
+        esc(&airbnb::flex_label(&flex)),
+        s.id
+    ))
 }
 
 /// Listing ids that would be alerted if their calendar allows it.
@@ -108,12 +153,7 @@ pub fn candidates(s: &Search, scan: &Scan, now: i64) -> Vec<u64> {
 
 /// Records a fetch result (plus calendar verdicts for the candidates) in the
 /// store and decides what to tell the user.
-pub fn apply(
-    store: &mut Store,
-    id: u32,
-    result: Result<Scan>,
-    verdicts: &HashMap<u64, Verdict>,
-) -> Outcome {
+pub fn apply(store: &mut Store, id: u32, result: Result<Scan>, checks: &Checks) -> Outcome {
     let now = now_ts();
     let Some(s) = store.get_mut(id) else {
         return Outcome::Gone;
@@ -148,6 +188,7 @@ pub fn apply(
         .into_iter()
         .partition(|l| l.matches_dates(wanted.as_ref()));
 
+    let notice = upgrade_notice(s);
     if baselining(s) {
         let first = !s.initialized;
         s.initialized = true;
@@ -161,6 +202,7 @@ pub fn apply(
                 name: s.name.clone(),
                 exact: exact.len(),
                 other_dates: other.len(),
+                flexible: s.flex(crate::util::today()).map(|f| airbnb::flex_label(&f)),
             };
         }
         // Upgraded from an older version: re-baseline without alerts.
@@ -169,8 +211,10 @@ pub fn apply(
             name: s.name.clone(),
             url: s.url.clone(),
             alerts: vec![],
+            notice,
         };
     }
+    s.schema = SCHEMA;
 
     let present: HashSet<u64> = exact.iter().map(|l| l.id).collect();
     let mut alerts = Vec::new();
@@ -180,7 +224,7 @@ pub fn apply(
             s.gone.remove(&l.id);
             continue;
         };
-        let verified = match verdicts.get(&l.id) {
+        let verified = match checks.verdicts.get(&l.id) {
             None => None,
             Some(Verdict::Available) => Some(true),
             Some(Verdict::Unknown(_)) => Some(false),
@@ -189,10 +233,12 @@ pub fn apply(
         };
         s.seen.insert(l.id);
         s.gone.remove(&l.id);
+        let windows = checks.windows.get(&l.id).cloned().unwrap_or_default();
         alerts.push(Alert {
             listing: l,
             again,
             verified,
+            windows,
         });
     }
     // Only a scan that read every page proves a listing is gone.
@@ -211,6 +257,7 @@ pub fn apply(
             name: s.name.clone(),
             url: s.url.clone(),
             alerts,
+            notice,
         };
     }
     Outcome::New {
@@ -218,6 +265,7 @@ pub fn apply(
         name: s.name.clone(),
         url: s.url.clone(),
         alerts,
+        notice,
     }
 }
 
@@ -239,35 +287,58 @@ pub fn listing_caption(search_name: &str, search_url: &str, alert: &Alert) -> St
     if !l.details.is_empty() {
         lines.push(esc(&truncate(&l.details, 200)));
     }
+    let fixed = airbnb::search_dates(search_url);
     if !l.price.is_empty() {
-        lines.push(format!("💰 {}", esc(&truncate(&l.price, 150))));
+        let mut price = format!("💰 {}", esc(&truncate(&l.price, 150)));
+        // Flexible searches: the price is for the dates Airbnb picked.
+        if fixed.is_none()
+            && let Some(d) = &l.dates
+        {
+            price.push_str(&format!(" ({})", esc(&airbnb::stay_label(d))));
+        }
+        lines.push(price);
     }
     if !l.rating.is_empty() {
         lines.push(format!("⭐ {}", esc(&l.rating)));
     }
-    if let Some(stay) = airbnb::search_dates(search_url) {
-        lines.push(format!("📅 {}", esc(&airbnb::stay_label(&stay))));
+    if let Some(stay) = &fixed {
+        lines.push(format!("📅 {}", esc(&airbnb::stay_label(stay))));
     }
-    match alert.verified {
-        Some(true) => lines.push("✅ Free for your dates — checked just now".into()),
-        Some(false) => lines.push("⚠️ Couldn't confirm availability — open it quickly".into()),
-        None => {}
+    if !alert.windows.is_empty() {
+        lines.push("📅 <b>Free stays</b> (calendar checked just now):".into());
+        for w in airbnb::stays_summary(&alert.windows, 6) {
+            lines.push(format!("  {}", esc(&w)));
+        }
+    } else {
+        match alert.verified {
+            Some(true) => lines.push("✅ Free for your dates — checked just now".into()),
+            Some(false) => lines.push("⚠️ Couldn't confirm availability — open it quickly".into()),
+            None => {}
+        }
     }
     lines.push(format!(
         "<a href=\"{}\">Open on Airbnb</a>",
-        esc(&airbnb::listing_url(search_url, l.id))
+        esc(&alert_link(search_url, alert))
     ));
     lines.join("\n")
+}
+
+/// The listing with the search's dates, or for flexible searches the first
+/// free stay (else the dates Airbnb suggested).
+fn alert_link(search_url: &str, alert: &Alert) -> String {
+    let stay = match alert.windows.first() {
+        Some(&(d, n)) => Some((airbnb::date_string(d), airbnb::date_string(d + n as i64))),
+        None if airbnb::search_dates(search_url).is_none() => alert.listing.dates.clone(),
+        None => None,
+    };
+    airbnb::listing_url_for(search_url, alert.listing.id, stay.as_ref())
 }
 
 fn notify(api: &dyn Api, chat_id: i64, name: &str, url: &str, alerts: &[Alert]) {
     for a in alerts.iter().take(MAX_MESSAGES_PER_CHECK) {
         let caption = listing_caption(name, url, a);
         // A big button: the fastest way to the booking page on a phone.
-        let kb = vec![vec![(
-            "🔗 Open in Airbnb".to_string(),
-            airbnb::listing_url(url, a.listing.id),
-        )]];
+        let kb = vec![vec![("🔗 Open in Airbnb".to_string(), alert_link(url, a))]];
         let sent_photo = match &a.listing.picture {
             Some(p) => api.send_photo(chat_id, p, &caption, Some(&kb)).is_ok(),
             None => false,
@@ -304,11 +375,20 @@ pub fn report(api: &dyn Api, outcome: &Outcome) {
             name,
             exact,
             other_dates,
+            flexible,
         } => {
-            let mut text = format!(
-                "✅ <b>#{id} {}</b> is live: {exact} listing(s) for your dates saved.",
-                esc(name)
-            );
+            let mut text = match flexible {
+                Some(f) => format!(
+                    "✅ <b>#{id} {}</b> is live: {exact} listing(s) saved. Flexible search: {}. \
+                     I check each new listing's calendar for free stays.",
+                    esc(name),
+                    esc(f)
+                ),
+                None => format!(
+                    "✅ <b>#{id} {}</b> is live: {exact} listing(s) for your dates saved.",
+                    esc(name)
+                ),
+            };
             if *other_dates > 0 {
                 text.push_str(&format!(
                     " {other_dates} more are only free on other dates — I ignore those \
@@ -323,7 +403,13 @@ pub fn report(api: &dyn Api, outcome: &Outcome) {
             name,
             url,
             alerts,
-        } => notify(api, *chat_id, name, url, alerts),
+            notice,
+        } => {
+            if let Some(n) = notice {
+                say(*chat_id, n);
+            }
+            notify(api, *chat_id, name, url, alerts)
+        }
         Outcome::Failed {
             chat_id,
             id,
@@ -349,49 +435,68 @@ pub fn report(api: &dyn Api, outcome: &Outcome) {
             name,
             url,
             alerts,
+            notice,
         } => {
             say(
                 *chat_id,
                 &format!("✅ Search <b>#{id} {}</b> works again.", esc(name)),
             );
+            if let Some(n) = notice {
+                say(*chat_id, n);
+            }
             notify(api, *chat_id, name, url, alerts);
         }
     }
 }
 
-/// Checks the live calendar of every alert candidate of a fresh scan.
+/// Checks the live calendar of every alert candidate of a fresh scan: the
+/// searched stay, or for flexible searches every stay that fits.
 fn verify_candidates(
     fetcher: &Fetcher,
     store: &Mutex<Store>,
     search_id: u32,
     scan: &Scan,
-) -> HashMap<u64, Verdict> {
-    let mut verdicts = HashMap::new();
+) -> Checks {
+    let mut checks = Checks::default();
     let Some(s) = store.lock().unwrap().get(search_id).cloned() else {
-        return verdicts;
+        return checks;
     };
-    let Some(stay) = airbnb::search_dates(&s.url) else {
-        return verdicts;
-    };
+    let today = crate::util::today();
+    let stay = airbnb::search_dates(&s.url);
+    let flex = s.flex(today);
+    if stay.is_none() && flex.is_none() {
+        return checks;
+    }
     for (i, id) in candidates(&s, scan, now_ts()).into_iter().enumerate() {
         let verdict = if i >= MAX_VERIFY_PER_CHECK {
             Verdict::Unknown("too many new listings to check".into())
+        } else if let Some(stay) = &stay {
+            fetcher.verify(&s.url, id, stay)
         } else {
-            let v = fetcher.verify(&s.url, id, &stay);
-            match &v {
-                Verdict::Available => log::info!("#{search_id}: listing {id} is free"),
-                Verdict::Unavailable(why) => {
-                    log::info!("#{search_id}: listing {id} is listed but not bookable: {why}")
+            let flex = flex.as_ref().expect("checked above");
+            match fetcher.free_stays(&s.url, id, flex, today) {
+                Ok(w) if w.is_empty() => {
+                    Verdict::Unavailable(format!("no free stay of {}", airbnb::flex_label(flex)))
                 }
-                Verdict::Unknown(why) => {
-                    log::warn!("#{search_id}: could not check listing {id}: {why}")
+                Ok(w) => {
+                    checks.windows.insert(id, w);
+                    Verdict::Available
                 }
+                Err(e) => Verdict::Unknown(e),
             }
-            v
         };
-        verdicts.insert(id, verdict);
+        match &verdict {
+            Verdict::Available => log::info!("#{search_id}: listing {id} is free"),
+            Verdict::Unavailable(why) => {
+                log::info!("#{search_id}: listing {id} is listed but not bookable: {why}")
+            }
+            Verdict::Unknown(why) => {
+                log::warn!("#{search_id}: could not check listing {id}: {why}")
+            }
+        }
+        checks.verdicts.insert(id, verdict);
     }
-    verdicts
+    checks
 }
 
 pub fn run(
@@ -426,7 +531,7 @@ pub fn run(
             }
             log::info!("checking #{} '{}'", s.id, s.name);
             let result = fetcher.fetch_all(&s.url, cfg.max_pages);
-            let verdicts = match &result {
+            let checks = match &result {
                 Ok(scan) => {
                     let wanted = airbnb::search_dates(&s.url);
                     let exact = scan
@@ -443,12 +548,12 @@ pub fn run(
                 }
                 Err(e) => {
                     log::warn!("#{} failed: {e:#}", s.id);
-                    HashMap::new()
+                    Checks::default()
                 }
             };
             let outcome = {
                 let mut st = store.lock().unwrap();
-                let o = apply(&mut st, s.id, result, &verdicts);
+                let o = apply(&mut st, s.id, result, &checks);
                 if let Err(e) = st.save() {
                     log::error!("saving searches failed: {e:#}");
                 }
@@ -522,8 +627,8 @@ mod tests {
         })
     }
 
-    fn none() -> HashMap<u64, Verdict> {
-        HashMap::new()
+    fn none() -> Checks {
+        Checks::default()
     }
 
     fn store(name: &str) -> Store {
@@ -609,16 +714,17 @@ mod tests {
     fn calendar_verdicts_decide() {
         let mut st = store("verdicts");
         apply(&mut st, 1, scan(vec![]), &none());
-        let booked = HashMap::from([(4, Verdict::Unavailable("2026-11-11 is booked".into()))]);
+        let booked: Checks =
+            HashMap::from([(4, Verdict::Unavailable("2026-11-11 is booked".into()))]).into();
         let o = apply(&mut st, 1, scan(vec![listing(4)]), &booked);
         assert!(alerts(o).is_empty(), "listed but booked: no alert");
         assert!(!st.all()[0].seen.contains(&4), "keeps watching it");
 
-        let free = HashMap::from([(4, Verdict::Available)]);
+        let free: Checks = HashMap::from([(4, Verdict::Available)]).into();
         let o = apply(&mut st, 1, scan(vec![listing(4)]), &free);
         assert_eq!(alerts(o), vec![(4, false, Some(true))]);
 
-        let unknown = HashMap::from([(5, Verdict::Unknown("HTTP 500".into()))]);
+        let unknown: Checks = HashMap::from([(5, Verdict::Unknown("HTTP 500".into()))]).into();
         let o = apply(&mut st, 1, scan(vec![listing(4), listing(5)]), &unknown);
         assert_eq!(alerts(o), vec![(5, false, Some(false))], "fail open");
     }
@@ -645,7 +751,7 @@ mod tests {
             ),
             vec![1]
         );
-        let free = HashMap::from([(1, Verdict::Available)]);
+        let free: Checks = HashMap::from([(1, Verdict::Available)]).into();
         let o = apply(&mut st, 1, scan(vec![listing(1), listing(2)]), &free);
         assert_eq!(alerts(o), vec![(1, true, Some(true))]);
         assert!(st.all()[0].gone.is_empty());
@@ -738,6 +844,7 @@ mod tests {
             listing: l,
             again,
             verified,
+            windows: vec![],
         }
     }
 
@@ -755,6 +862,7 @@ mod tests {
                 name: "L".into(),
                 url: DATED.into(),
                 alerts,
+                notice: None,
             },
         );
         let sent = api.sent.lock().unwrap();
@@ -814,6 +922,7 @@ mod tests {
                 alert(listing(1), false, Some(true)),
                 alert(without_photo, false, None),
             ],
+            notice: None,
         };
         report(&api, &new);
         assert_eq!(api.photos.lock().unwrap().len(), 1);
@@ -843,6 +952,7 @@ mod tests {
                     name: "L".into(),
                     exact: 2,
                     other_dates: other,
+                    flexible: None,
                 },
             );
             let last = api.sent.lock().unwrap().last().unwrap().1.clone();
@@ -861,6 +971,7 @@ mod tests {
             name: "L".into(),
             url: "u".into(),
             alerts: (1..=11).map(|i| alert(listing(i), false, None)).collect(),
+            notice: None,
         };
         report(&down, &many);
     }
@@ -1048,5 +1159,187 @@ mod tests {
             .map(|s| s.initialized)
             .collect();
         assert_eq!(inits, [true, false]);
+    }
+
+    const FLEX: &str = "https://www.airbnb.com/s/Barcelona/homes?adults=2&date_picker_type=flexible_dates&flexible_trip_dates[]=december&flexible_trip_lengths[]=one_week";
+
+    #[test]
+    fn flexible_searches_alert_with_their_free_stays() {
+        let dir = std::env::temp_dir().join(format!("abn-poll-{}-flex", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = Store::load(&dir.join("s.json")).unwrap();
+        st.add(5, "BCN".into(), FLEX.into());
+        // Airbnb picks dates per listing in flexible results; all of them count.
+        let suggested = |id| Listing {
+            dates: Some(("2026-12-05".into(), "2026-12-12".into())),
+            price: "€700 for 7 nights".into(),
+            ..listing(id)
+        };
+        let o = apply(&mut st, 1, scan(vec![suggested(1)]), &none());
+        let Outcome::Baseline {
+            flexible, exact, ..
+        } = o
+        else {
+            unreachable!("{o:?}")
+        };
+        assert_eq!(exact, 1);
+        assert!(flexible.unwrap().ends_with("· 7 nights"));
+
+        let day = |s: &str| crate::airbnb::day_number(s).unwrap();
+        let windows = vec![(day("2026-12-03"), 7), (day("2026-12-04"), 7)];
+        let checks = Checks {
+            verdicts: HashMap::from([
+                (2, Verdict::Available),
+                (3, Verdict::Unavailable("none".into())),
+            ]),
+            windows: HashMap::from([(2, windows.clone())]),
+        };
+        let o = apply(
+            &mut st,
+            1,
+            scan(vec![suggested(1), suggested(2), suggested(3)]),
+            &checks,
+        );
+        let Outcome::New { alerts, url, .. } = o else {
+            unreachable!("{o:?}")
+        };
+        assert_eq!(alerts.len(), 1, "3 has no free stay");
+        assert_eq!(alerts[0].windows, windows);
+
+        let c = listing_caption("BCN", &url, &alerts[0]);
+        assert!(c.contains("📅 <b>Free stays</b>"), "{c}");
+        assert!(c.contains("7 nights: Dec 3–4"), "{c}");
+        assert!(
+            c.contains("(5–12 Dec 2026 · 7 nights)"),
+            "price is for Airbnb's dates: {c}"
+        );
+        assert!(!c.contains("Free for your dates"));
+        assert!(
+            alert_link(&url, &alerts[0])
+                .ends_with("/rooms/2?adults=2&check_in=2026-12-03&check_out=2026-12-10")
+        );
+        // Without windows, a flexible alert links to Airbnb's suggested dates.
+        let bare = Alert {
+            windows: vec![],
+            ..alerts[0].clone()
+        };
+        assert!(alert_link(&url, &bare).ends_with("check_in=2026-12-05&check_out=2026-12-12"));
+        // Fixed-date searches keep their own dates.
+        assert!(alert_link(DATED, &bare).contains("check_in=2026-11-10"));
+
+        let api = MockApi::default();
+        report(
+            &api,
+            &Outcome::Baseline {
+                chat_id: 5,
+                id: 1,
+                name: "BCN".into(),
+                exact: 4,
+                other_dates: 0,
+                flexible: Some("Dec 2026 · 7 nights".into()),
+            },
+        );
+        let text = api.sent.lock().unwrap()[0].1.clone();
+        assert!(
+            text.contains("4 listing(s) saved. Flexible search: Dec 2026 · 7 nights"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn existing_flexible_searches_get_a_one_time_notice() {
+        let dir = std::env::temp_dir().join(format!("abn-poll-{}-flexmigrate", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = Store::load(&dir.join("s.json")).unwrap();
+        st.add(5, "Poblenou".into(), FLEX.into());
+        st.add(5, "Rome".into(), DATED.into());
+        // As saved by the previous version.
+        for id in [1, 2] {
+            let s = st.get_mut(id).unwrap();
+            s.initialized = true;
+            s.schema = 2;
+            s.seen = [1, 2].into();
+        }
+        let free: Checks = HashMap::from([(3, Verdict::Available)]).into();
+        let o = apply(
+            &mut st,
+            1,
+            scan(vec![listing(1), listing(2), listing(3)]),
+            &free,
+        );
+        let Outcome::New { notice, alerts, .. } = o else {
+            unreachable!("{o:?}")
+        };
+        let notice = notice.expect("flexible search gets a notice");
+        assert!(
+            notice.contains("#1 Poblenou</b> is a flexible search: Dec"),
+            "{notice}"
+        );
+        assert!(notice.contains("/nights 1"), "{notice}");
+        // Known listings stay known; a genuinely new one is still alerted.
+        assert_eq!(
+            alerts.iter().map(|a| a.listing.id).collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert_eq!(st.get(1).unwrap().schema, SCHEMA);
+
+        // Only once.
+        let o = apply(
+            &mut st,
+            1,
+            scan(vec![listing(1), listing(2), listing(3)]),
+            &none(),
+        );
+        assert!(matches!(o, Outcome::New { notice: None, .. }));
+        // Fixed-date searches upgrade silently.
+        let o = apply(&mut st, 2, scan(vec![listing(1), listing(2)]), &none());
+        assert!(matches!(o, Outcome::New { notice: None, .. }));
+        assert_eq!(st.get(2).unwrap().schema, SCHEMA);
+
+        // Even very old flexible searches (re-baselined) get it.
+        let s = st.get_mut(1).unwrap();
+        s.schema = 0;
+        let o = apply(&mut st, 1, scan(vec![listing(1)]), &none());
+        assert!(matches!(
+            o,
+            Outcome::New {
+                notice: Some(_),
+                ..
+            }
+        ));
+
+        // The notice is sent before the alerts, also when recovering.
+        let api = MockApi::default();
+        for o in [
+            Outcome::New {
+                chat_id: 5,
+                name: "P".into(),
+                url: FLEX.into(),
+                alerts: vec![],
+                notice: Some("ℹ️ hello".into()),
+            },
+            Outcome::Recovered {
+                chat_id: 5,
+                id: 1,
+                name: "P".into(),
+                url: FLEX.into(),
+                alerts: vec![],
+                notice: Some("ℹ️ again".into()),
+            },
+        ] {
+            report(&api, &o);
+        }
+        let sent: Vec<String> = api
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|m| m.1.clone())
+            .collect();
+        assert_eq!(sent[0], "ℹ️ hello");
+        assert!(sent[1].contains("works again"));
+        assert_eq!(sent[2], "ℹ️ again");
     }
 }

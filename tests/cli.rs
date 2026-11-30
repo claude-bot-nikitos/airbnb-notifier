@@ -150,6 +150,12 @@ fn test_command_prints_listings() {
         &["test", "https://www.airbnb.com/s/x/homes", "--pages", "5"],
     );
     assert!(out.contains("Dates: none"), "{out}");
+    let flexible = "https://www.airbnb.com/s/x/homes?date_picker_type=flexible_dates&flexible_trip_lengths%5B%5D=weekend_trip";
+    let out = ok(&cfg, &["test", flexible, "--verify"]);
+    assert!(out.contains("Dates: flexible, "), "{out}");
+    assert!(out.contains("· 2 nights"), "{out}");
+    assert!(out.contains("11  [FREE 2 nights: "), "{out}");
+    assert!(out.contains("12  [BOOKED (no free stay of"), "{out}");
 
     *airbnb.fail_with.lock().unwrap() = Some(403);
     assert!(fails(&cfg, &["test", "https://www.airbnb.com/s/x/homes"]).contains("HTTP 403"));
@@ -218,7 +224,8 @@ fn selftest_checks_saved_searches_and_fails_loudly() {
         cfg.with_file_name("searches.json"),
         r#"{"next_id":3,"searches":[
             {"id":1,"chat_id":7,"name":"Imperia","url":"https://www.airbnb.com/s/Imperia/homes?checkin=2026-11-10&checkout=2026-11-15"},
-            {"id":2,"chat_id":7,"name":"Flexible","url":"https://www.airbnb.com/s/Rome/homes"}]}"#,
+            {"id":2,"chat_id":7,"name":"Flexible","url":"https://www.airbnb.com/s/Rome/homes"},
+            {"id":3,"chat_id":7,"name":"Week","url":"https://www.airbnb.com/s/Rome/homes?date_picker_type=flexible_dates&flexible_trip_lengths%5B%5D=one_week"}]}"#,
     )
     .unwrap();
     let out = ok(&cfg, &["selftest"]);
@@ -231,6 +238,17 @@ fn selftest_checks_saved_searches_and_fails_loudly() {
         "{out}"
     );
     assert!(
+        out.contains("✅ Calendar check #3 Week: works (listing 11: no free stay of"),
+        "{out}"
+    );
+    airbnb.booked.lock().unwrap().clear();
+    let out = ok(&cfg, &["selftest"]);
+    assert!(
+        out.contains("✅ Calendar check #3 Week: works (listing 11: "),
+        "{out}"
+    );
+    assert!(out.contains(" free stays, 7 nights: "), "{out}");
+    assert!(
         out.contains("⚠️ Calendar check #2 Flexible: skipped: the search has no dates"),
         "{out}"
     );
@@ -242,6 +260,10 @@ fn selftest_checks_saved_searches_and_fails_loudly() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
         text.contains("❌ Calendar check #1 Imperia: calendar: HTTP 500"),
+        "{text}"
+    );
+    assert!(
+        text.contains("❌ Calendar check #3 Week: calendar: HTTP 500"),
         "{text}"
     );
     assert!(text.contains("Some checks FAILED."), "{text}");
@@ -263,6 +285,10 @@ fn selftest_checks_saved_searches_and_fails_loudly() {
         "{out}"
     );
     assert!(out.contains("skipped: no listing for your dates"), "{out}");
+    assert!(
+        out.contains("⚠️ Calendar check #3 Week: skipped: no listings on page 1"),
+        "{out}"
+    );
 }
 
 #[test]

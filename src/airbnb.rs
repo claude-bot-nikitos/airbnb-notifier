@@ -275,14 +275,43 @@ impl Fetcher {
     /// Checks the listing's live calendar for the searched stay. Search
     /// results can lag behind bookings; the calendar is what booking uses.
     pub fn verify(&self, search_url: &str, listing_id: u64, stay: &(String, String)) -> Verdict {
-        match self.fetch_calendar(search_url, listing_id, &stay.0) {
+        let Some((year, month, _)) = parse_date(&stay.0) else {
+            return Verdict::Unknown("bad date".into());
+        };
+        match self.fetch_calendar(search_url, listing_id, year, month, 2) {
             Ok(json) => judge_calendar(&json, &stay.0, &stay.1),
             Err(e) => Verdict::Unknown(format!("{e:#}")),
         }
     }
 
-    fn fetch_calendar(&self, search_url: &str, listing_id: u64, checkin: &str) -> Result<Value> {
-        let (year, month, _) = parse_date(checkin).ok_or_else(|| anyhow!("bad date"))?;
+    /// Every stay of a flexible search that the listing's calendar allows:
+    /// (check-in day number, nights), check-ins within the search's months.
+    pub fn free_stays(
+        &self,
+        search_url: &str,
+        listing_id: u64,
+        flex: &Flex,
+        today: i64,
+    ) -> Result<Vec<(i64, u32)>, String> {
+        let (Some(&(y1, m1)), Some(&(y2, m2))) = (flex.months.first(), flex.months.last()) else {
+            return Err("no months to check".into());
+        };
+        // One extra month for stays that end after the last month.
+        let count = ((y2 - y1) * 12 + m2 as i64 - m1 as i64 + 2).clamp(1, 12);
+        let json = self
+            .fetch_calendar(search_url, listing_id, y1, m1, count)
+            .map_err(|e| format!("{e:#}"))?;
+        stays_in_calendar(&json, flex, today)
+    }
+
+    fn fetch_calendar(
+        &self,
+        search_url: &str,
+        listing_id: u64,
+        year: i64,
+        month: u32,
+        count: i64,
+    ) -> Result<Value> {
         let mut u = match &self.origin {
             Some(o) => o.clone(),
             None => {
@@ -297,7 +326,7 @@ impl Fetcher {
             "/api/v3/PdpAvailabilityCalendar/{CALENDAR_QUERY_HASH}"
         ));
         let variables = serde_json::json!({"request": {
-            "count": 2, "listingId": listing_id.to_string(), "month": month, "year": year
+            "count": count, "listingId": listing_id.to_string(), "month": month, "year": year
         }});
         let extensions = serde_json::json!({"persistedQuery": {
             "version": 1, "sha256Hash": CALENDAR_QUERY_HASH
@@ -329,28 +358,41 @@ impl Fetcher {
     }
 }
 
+type Days<'a> = HashMap<&'a str, &'a Value>;
+
+fn calendar_days(json: &Value) -> Option<Days<'_>> {
+    let months = json
+        .pointer("/data/merlin/pdpAvailabilityCalendar/calendarMonths")
+        .and_then(Value::as_array)?;
+    Some(
+        months
+            .iter()
+            .filter_map(|m| m.get("days").and_then(Value::as_array))
+            .flatten()
+            .filter_map(|d| Some((d.get("calendarDate")?.as_str()?, d)))
+            .collect(),
+    )
+}
+
 /// Decides from a PdpAvailabilityCalendar response whether the stay
 /// `checkin`..`checkout` (YYYY-MM-DD) can be booked.
 pub fn judge_calendar(json: &Value, checkin: &str, checkout: &str) -> Verdict {
-    let Some(months) = json
-        .pointer("/data/merlin/pdpAvailabilityCalendar/calendarMonths")
-        .and_then(Value::as_array)
-    else {
+    let Some(days) = calendar_days(json) else {
         return Verdict::Unknown("calendar: unexpected response".into());
     };
-    let days: HashMap<&str, &Value> = months
-        .iter()
-        .filter_map(|m| m.get("days").and_then(Value::as_array))
-        .flatten()
-        .filter_map(|d| Some((d.get("calendarDate")?.as_str()?, d)))
-        .collect();
     let (Some(start), Some(end)) = (day_number(checkin), day_number(checkout)) else {
         return Verdict::Unknown("calendar: bad dates".into());
     };
+    stay_check(&days, start, end)
+}
+
+/// The booking rules for one stay (day numbers), as Airbnb applies them.
+fn stay_check(days: &Days, start: i64, end: i64) -> Verdict {
+    let (checkin, checkout) = (date_string(start), date_string(end));
     let nights = end - start;
     let flag = |d: &Value, k: &str| d.get(k).and_then(Value::as_bool);
 
-    let Some(first) = days.get(checkin) else {
+    let Some(first) = days.get(checkin.as_str()) else {
         return Verdict::Unknown("calendar: check-in day missing".into());
     };
     if flag(first, "availableForCheckin") == Some(false) || flag(first, "bookable") == Some(false) {
@@ -377,12 +419,227 @@ pub fn judge_calendar(json: &Value, checkin: &str, checkout: &str) -> Verdict {
             Some(_) => {}
         }
     }
-    if let Some(last) = days.get(checkout)
+    if let Some(last) = days.get(checkout.as_str())
         && flag(last, "availableForCheckout") == Some(false)
     {
         return Verdict::Unavailable(format!("no check-out on {checkout}"));
     }
     Verdict::Available
+}
+
+/// All bookable stays of `flex` in a calendar response: check-in from
+/// `today` on, within the search's months, `min_nights..=max_nights` long.
+pub fn stays_in_calendar(json: &Value, flex: &Flex, today: i64) -> Result<Vec<(i64, u32)>, String> {
+    let days = calendar_days(json).ok_or("calendar: unexpected response")?;
+    let mut out = Vec::new();
+    let mut seen_any = false;
+    for &(y, m) in &flex.months {
+        let (first, next) = month_bounds(y, m);
+        for d in first.max(today)..next {
+            if !days.contains_key(date_string(d).as_str()) {
+                continue;
+            }
+            seen_any = true;
+            for n in flex.min_nights..=flex.max_nights {
+                if stay_check(&days, d, d + n as i64) == Verdict::Available {
+                    out.push((d, n));
+                }
+            }
+        }
+    }
+    if !seen_any {
+        return Err("calendar: the search's months are missing".into());
+    }
+    Ok(out)
+}
+
+/// Day numbers of the first day of a month and of the next month.
+fn month_bounds(y: i64, m: u32) -> (i64, i64) {
+    let first = day_number(&format!("{y:04}-{m:02}-01")).expect("valid date");
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    let next = day_number(&format!("{ny:04}-{nm:02}-01")).expect("valid date");
+    (first, next)
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const MONTH_NAMES: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
+
+/// A flexible search ("a week in December"): which months, how many nights.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Flex {
+    /// (year, month), in order.
+    pub months: Vec<(i64, u32)>,
+    pub min_nights: u32,
+    pub max_nights: u32,
+}
+
+/// Reads a flexible-dates search URL. Months named without a year mean
+/// their next occurrence from `today` (a day number); no months means the
+/// coming three. `None` for searches with fixed dates or no flexibility.
+pub fn flexible(search_url: &str, today: i64) -> Option<Flex> {
+    if search_dates(search_url).is_some() {
+        return None;
+    }
+    let u = Url::parse(search_url).ok()?;
+    let pairs: Vec<(String, String)> = u
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let values = |key: &str| -> Vec<&str> {
+        pairs
+            .iter()
+            .filter(|(k, _)| k == key || k == &format!("{key}[]"))
+            .map(|(_, v)| v.as_str())
+            .collect()
+    };
+    let is_flexible = values("date_picker_type").contains(&"flexible_dates")
+        || !values("flexible_trip_dates").is_empty();
+    if !is_flexible {
+        return None;
+    }
+    let (ty, tm, _) = parse_date(&date_string(today))?;
+    let mut months: Vec<(i64, u32)> = values("flexible_trip_dates")
+        .iter()
+        .filter_map(|v| {
+            let m = MONTH_NAMES.iter().position(|n| n.eq_ignore_ascii_case(v))? as u32 + 1;
+            Some(if m >= tm { (ty, m) } else { (ty + 1, m) })
+        })
+        .collect();
+    if months.is_empty() {
+        months = (0..3)
+            .map(|i| {
+                let k = tm - 1 + i;
+                (ty + (k / 12) as i64, k % 12 + 1)
+            })
+            .collect();
+    }
+    months.sort();
+    months.dedup();
+    let lengths: Vec<(u32, u32)> = values("flexible_trip_lengths")
+        .iter()
+        .filter_map(|v| match *v {
+            "weekend_trip" => Some((2, 2)),
+            "one_week" => Some((7, 7)),
+            "one_month" => Some((28, 28)),
+            _ => None,
+        })
+        .collect();
+    let (min_nights, max_nights) = if lengths.is_empty() {
+        (7, 7)
+    } else {
+        (
+            lengths.iter().map(|l| l.0).min()?,
+            lengths.iter().map(|l| l.1).max()?,
+        )
+    };
+    Some(Flex {
+        months,
+        min_nights,
+        max_nights,
+    })
+}
+
+/// "Dec 2026 · 7 nights", "Dec 2026, Jan 2027 · 5–15 nights".
+pub fn flex_label(flex: &Flex) -> String {
+    let months: Vec<String> = flex
+        .months
+        .iter()
+        .map(|(y, m)| format!("{} {y}", MONTHS[*m as usize - 1]))
+        .collect();
+    format!(
+        "{} · {}",
+        months.join(", "),
+        nights_label(flex.min_nights, flex.max_nights)
+    )
+}
+
+fn nights_label(a: u32, b: u32) -> String {
+    match (a, b) {
+        (1, 1) => "1 night".into(),
+        (a, b) if a == b => format!("{a} nights"),
+        (a, b) => format!("{a}–{b} nights"),
+    }
+}
+
+/// "Dec 3–9, 14, 20–22 · Jan 2" for check-in day numbers (sorted).
+fn arrivals_label(days: &[i64]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut month: Option<(i64, u32)> = None;
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    let flush =
+        |parts: &mut Vec<String>, month: Option<(i64, u32)>, spans: &mut Vec<(u32, u32)>| {
+            if let Some((_, m)) = month {
+                let list: Vec<String> = spans
+                    .iter()
+                    .map(|&(a, b)| {
+                        if a == b {
+                            a.to_string()
+                        } else {
+                            format!("{a}–{b}")
+                        }
+                    })
+                    .collect();
+                parts.push(format!("{} {}", MONTHS[m as usize - 1], list.join(", ")));
+            }
+            spans.clear();
+        };
+    for &d in days {
+        let (y, m, day) = parse_date(&date_string(d)).expect("valid date");
+        if month != Some((y, m)) {
+            flush(&mut parts, month, &mut spans);
+            month = Some((y, m));
+        }
+        match spans.last_mut() {
+            Some(last) if last.1 + 1 == day => last.1 = day,
+            _ => spans.push((day, day)),
+        }
+    }
+    flush(&mut parts, month, &mut spans);
+    parts.join(" · ")
+}
+
+/// Summarizes free stays as lines like "7 nights: Dec 3–9, 14"; lengths with
+/// the same check-ins are merged ("5–7 nights: …"). At most `max_lines`.
+pub fn stays_summary(stays: &[(i64, u32)], max_lines: usize) -> Vec<String> {
+    let mut by_nights: std::collections::BTreeMap<u32, Vec<i64>> = Default::default();
+    for &(d, n) in stays {
+        by_nights.entry(n).or_default().push(d);
+    }
+    let mut lines: Vec<(u32, u32, String)> = Vec::new();
+    for (n, mut days) in by_nights {
+        days.sort();
+        days.dedup();
+        let label = arrivals_label(&days);
+        match lines.last_mut() {
+            Some((_, hi, last)) if *hi + 1 == n && *last == label => *hi = n,
+            _ => lines.push((n, n, label)),
+        }
+    }
+    let total = lines.len();
+    let mut out: Vec<String> = lines
+        .into_iter()
+        .take(max_lines)
+        .map(|(a, b, l)| format!("{}: {l}", nights_label(a, b)))
+        .collect();
+    if total > max_lines {
+        out.push(format!("…and {} more lengths", total - max_lines));
+    }
+    out
 }
 
 /// The page embeds the web API key as `"api_config":{"key":"…"`.
@@ -405,7 +662,7 @@ pub fn parse_date(s: &str) -> Option<(i64, u32, u32)> {
 }
 
 /// Days since 1970-01-01 (Howard Hinnant's days_from_civil).
-fn day_number(s: &str) -> Option<i64> {
+pub fn day_number(s: &str) -> Option<i64> {
     let (y, m, d) = parse_date(s)?;
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -444,9 +701,6 @@ pub fn search_dates(search_url: &str) -> Option<(String, String)> {
 
 /// "10–15 Nov 2026 · 5 nights"-style summary of a stay.
 pub fn stay_label(stay: &(String, String)) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let (Some((y1, m1, d1)), Some((y2, m2, d2)), Some(a), Some(b)) = (
         parse_date(&stay.0),
         parse_date(&stay.1),
@@ -597,16 +851,24 @@ pub fn default_name(search_url: &str) -> String {
 
 /// Link to a listing, keeping the dates and guests from the search.
 pub fn listing_url(search_url: &str, id: u64) -> String {
+    listing_url_for(search_url, id, None)
+}
+
+/// Like `listing_url`, but for the given stay instead of the search's dates.
+pub fn listing_url_for(search_url: &str, id: u64, stay: Option<&(String, String)>) -> String {
     let base = Url::parse(search_url)
         .ok()
         .and_then(|u| u.host_str().map(|h| format!("https://{h}")))
         .unwrap_or_else(|| "https://www.airbnb.com".into());
     let mut u = Url::parse(&format!("{base}/rooms/{id}")).expect("valid url");
     if let Ok(s) = Url::parse(search_url) {
-        let keep = [
-            "checkin", "checkout", "adults", "children", "infants", "pets",
-        ];
-        let pairs: Vec<(String, String)> = s
+        let keep: &[&str] = match stay {
+            Some(_) => &["adults", "children", "infants", "pets"],
+            None => &[
+                "checkin", "checkout", "adults", "children", "infants", "pets",
+            ],
+        };
+        let mut pairs: Vec<(String, String)> = s
             .query_pairs()
             .filter(|(k, _)| keep.contains(&k.as_ref()))
             .map(|(k, v)| {
@@ -617,6 +879,10 @@ pub fn listing_url(search_url: &str, id: u64) -> String {
                 )
             })
             .collect();
+        if let Some((a, b)) = stay {
+            pairs.push(("check_in".into(), a.clone()));
+            pairs.push(("check_out".into(), b.clone()));
+        }
         if !pairs.is_empty() {
             u.query_pairs_mut().extend_pairs(pairs);
         }
@@ -1324,5 +1590,267 @@ mod tests {
         assert_eq!(find_api_key(r#"{"api_config":{"key":"<script>"}}"#), None);
         assert_eq!(find_api_key(r#"{"api_config":{"key":"unterminated"#), None);
         assert_eq!(find_api_key("nothing here"), None);
+    }
+}
+
+#[cfg(test)]
+mod flexible_tests {
+    use super::*;
+
+    fn day(s: &str) -> i64 {
+        day_number(s).unwrap()
+    }
+
+    /// The link a user actually shared: a week in December, Poblenou.
+    const POBLENOU: &str = "https://www.airbnb.es/s/Poblenou--Barcelona/homes?acp_id=64654265-c793-483e-93d6-46e7824c61d2&adults=4&children=1&date_picker_type=flexible_dates&flexible_trip_dates%5B%5D=december&infants=1&ref_fsid=815c6c77-3094-4eba-b1f8-aab5f0daa97f&ref_search_session_id=f48a0623-9cbe-4642-98bc-3b1da9ae37a8&search_mode=regular_search&place_id=ChIJoa4TSxWjpBIRM9ft9a1VYHo&refinement_paths%5B%5D=%2Fhomes&flexible_trip_lengths%5B%5D=one_week&ne_lat=41.40742331501068&sw_lat=41.388113708530284&ne_lng=2.172732506901326&sw_lng=2.1548323012462447&monthly_start_date=2026-12-01&monthly_length=3&monthly_end_date=2027-03-01&search_by_map=true&min_bedrooms=2&min_bathrooms=2&amenities%5B%5D=33&room_types%5B%5D=Entire%20home%2Fapt&price_max=1197&price_filter_input_type=2&price_filter_num_nights=5&channel=EXPLORE&selected_filter_order%5B%5D=min_bathrooms%3A2&selected_filter_order%5B%5D=amenities%3A33&selected_filter_order%5B%5D=price_max%3A1197&selected_filter_order%5B%5D=min_bedrooms%3A2&selected_filter_order%5B%5D=room_types%3AEntire%20home%2Fapt&zoom=15.11591208584444&search_type=user_map_move&zoom_level=15.11591208584444";
+
+    #[test]
+    fn reads_the_shared_flexible_link() {
+        let f = flexible(POBLENOU, day("2026-11-30")).unwrap();
+        assert_eq!(
+            f,
+            Flex {
+                months: vec![(2026, 12)],
+                min_nights: 7,
+                max_nights: 7
+            }
+        );
+        assert_eq!(flex_label(&f), "Dec 2026 · 7 nights");
+        assert_eq!(search_dates(POBLENOU), None);
+        // It's a valid search URL for the bot.
+        assert!(is_search_url(&Url::parse(POBLENOU).unwrap()));
+        assert_eq!(default_name(POBLENOU), "Poblenou, Barcelona");
+    }
+
+    #[test]
+    fn flexible_variants() {
+        let base = "https://www.airbnb.com/s/x/homes?date_picker_type=flexible_dates";
+        // A past month means next year's.
+        let f = flexible(
+            &format!("{base}&flexible_trip_dates[]=december"),
+            day("2027-01-15"),
+        )
+        .unwrap();
+        assert_eq!(f.months, vec![(2027, 12)]);
+        // The current month counts (rest of it).
+        let f = flexible(
+            &format!("{base}&flexible_trip_dates[]=january"),
+            day("2027-01-15"),
+        )
+        .unwrap();
+        assert_eq!(f.months, vec![(2027, 1)]);
+        // Several months across the new year, in order; several lengths.
+        let u = format!(
+            "{base}&flexible_trip_dates[]=january&flexible_trip_dates[]=December&flexible_trip_dates[]=bogus\
+             &flexible_trip_lengths[]=weekend_trip&flexible_trip_lengths[]=one_week"
+        );
+        let f = flexible(&u, day("2026-11-30")).unwrap();
+        assert_eq!(f.months, vec![(2026, 12), (2027, 1)]);
+        assert_eq!((f.min_nights, f.max_nights), (2, 7));
+        assert_eq!(flex_label(&f), "Dec 2026, Jan 2027 · 2–7 nights");
+        let f = flexible(
+            &format!("{base}&flexible_trip_lengths[]=one_month"),
+            day("2026-11-30"),
+        )
+        .unwrap();
+        assert_eq!((f.min_nights, f.max_nights), (28, 28));
+        // No months: the coming three. Unknown length: a week.
+        let f = flexible(base, day("2026-11-30")).unwrap();
+        assert_eq!(f.months, vec![(2026, 11), (2026, 12), (2027, 1)]);
+        assert_eq!((f.min_nights, f.max_nights), (7, 7));
+        let f = flexible(
+            &format!("{base}&flexible_trip_lengths[]=whatever"),
+            day("2026-11-30"),
+        )
+        .unwrap();
+        assert_eq!(f.min_nights, 7);
+        // Months alone make it flexible too.
+        assert!(
+            flexible(
+                "https://www.airbnb.com/s/x/homes?flexible_trip_dates=march",
+                day("2026-11-30")
+            )
+            .is_some()
+        );
+        // Not flexible.
+        for u in [
+            "https://www.airbnb.com/s/x/homes?adults=2",
+            "https://www.airbnb.com/s/x/homes?date_picker_type=flexible_dates&checkin=2026-12-01&checkout=2026-12-08",
+            "not a url",
+        ] {
+            assert!(flexible(u, day("2026-11-30")).is_none(), "{u}");
+        }
+    }
+
+    fn cal(months: &[(i64, u32)], booked: &[&str], tweak: impl Fn(&str, &mut Value)) -> Value {
+        let mut out = Vec::new();
+        for &(y, m) in months {
+            let (a, b) = month_bounds(y, m);
+            let days: Vec<Value> = (a..b)
+                .map(|d| {
+                    let date = date_string(d);
+                    let free = !booked.contains(&date.as_str());
+                    let mut v = serde_json::json!({"calendarDate": date, "available": free,
+                        "availableForCheckin": free, "availableForCheckout": true,
+                        "minNights": 1, "maxNights": 365});
+                    tweak(&date, &mut v);
+                    v
+                })
+                .collect();
+            out.push(serde_json::json!({"days": days}));
+        }
+        serde_json::json!({"data": {"merlin": {"pdpAvailabilityCalendar": {"calendarMonths": out}}}})
+    }
+
+    fn week_in_dec() -> Flex {
+        Flex {
+            months: vec![(2026, 12)],
+            min_nights: 7,
+            max_nights: 7,
+        }
+    }
+
+    fn arrivals(stays: &[(i64, u32)]) -> Vec<String> {
+        stays
+            .iter()
+            .map(|&(d, _)| date_string(d)[8..].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn finds_every_free_stay() {
+        let months = [(2026, 12), (2027, 1)];
+        let today = day("2026-11-30");
+        // Everything free: every December check-in works (stays end in January).
+        let all = stays_in_calendar(&cal(&months, &[], |_, _| {}), &week_in_dec(), today).unwrap();
+        assert_eq!(all.len(), 31);
+        assert!(all.iter().all(|&(_, n)| n == 7));
+
+        // 10 Dec booked: check-ins 3 Dec or earlier, or 11 Dec or later.
+        let w = stays_in_calendar(
+            &cal(&months, &["2026-12-10"], |_, _| {}),
+            &week_in_dec(),
+            today,
+        )
+        .unwrap();
+        let got = arrivals(&w);
+        assert_eq!(got.first().unwrap(), "01");
+        assert!(got.contains(&"03".to_string()) && !got.contains(&"04".to_string()));
+        assert!(!got.contains(&"10".to_string()) && got.contains(&"11".to_string()));
+        assert_eq!(
+            stays_summary(&w, 6),
+            vec!["7 nights: Dec 1–3, 11–31".to_string()]
+        );
+
+        // Minimum stay 10 on the 20th, no check-in on Saturdays-style flags.
+        let w = stays_in_calendar(
+            &cal(&months, &[], |d, v| {
+                if d == "2026-12-20" {
+                    v["minNights"] = 10.into();
+                }
+                if d == "2026-12-21" {
+                    v["availableForCheckin"] = false.into();
+                }
+                if d == "2026-12-29" {
+                    v["availableForCheckout"] = false.into();
+                }
+            }),
+            &week_in_dec(),
+            today,
+        )
+        .unwrap();
+        let got = arrivals(&w);
+        assert!(!got.contains(&"20".to_string()), "min 10 nights");
+        assert!(!got.contains(&"21".to_string()), "no check-in");
+        assert!(!got.contains(&"22".to_string()), "no check-out on 29th");
+
+        // Check-ins before today are skipped.
+        let w = stays_in_calendar(
+            &cal(&months, &[], |_, _| {}),
+            &week_in_dec(),
+            day("2026-12-20"),
+        )
+        .unwrap();
+        assert_eq!(arrivals(&w).first().unwrap(), "20");
+
+        // A range of lengths.
+        let flex = Flex {
+            min_nights: 5,
+            max_nights: 6,
+            ..week_in_dec()
+        };
+        let w = stays_in_calendar(&cal(&months, &["2026-12-06"], |_, _| {}), &flex, today).unwrap();
+        assert_eq!(
+            stays_summary(&w, 6),
+            vec![
+                "5 nights: Dec 1, 7–31".to_string(),
+                "6 nights: Dec 7–31".to_string()
+            ]
+        );
+
+        // Stays that need days outside the response are not offered.
+        let w =
+            stays_in_calendar(&cal(&[(2026, 12)], &[], |_, _| {}), &week_in_dec(), today).unwrap();
+        assert_eq!(
+            arrivals(&w).last().unwrap(),
+            "25",
+            "checkout 1 Jan is the last day we know"
+        );
+
+        // Missing months or junk.
+        assert!(
+            stays_in_calendar(&cal(&[(2027, 3)], &[], |_, _| {}), &week_in_dec(), today).is_err()
+        );
+        assert!(stays_in_calendar(&serde_json::json!({}), &week_in_dec(), today).is_err());
+    }
+
+    #[test]
+    fn stays_summary_formatting() {
+        let s = |d: &str, n: u32| (day(d), n);
+        // Same check-ins for consecutive lengths are merged; months are split.
+        let stays = vec![
+            s("2026-12-30", 5),
+            s("2026-12-31", 5),
+            s("2027-01-02", 5),
+            s("2026-12-30", 6),
+            s("2026-12-31", 6),
+            s("2027-01-02", 6),
+            s("2026-12-30", 8),
+        ];
+        assert_eq!(
+            stays_summary(&stays, 6),
+            vec![
+                "5–6 nights: Dec 30–31 · Jan 2".to_string(),
+                "8 nights: Dec 30".to_string()
+            ]
+        );
+        assert_eq!(
+            stays_summary(&stays, 1),
+            vec![
+                "5–6 nights: Dec 30–31 · Jan 2".to_string(),
+                "…and 1 more lengths".to_string()
+            ]
+        );
+        assert!(stays_summary(&[], 3).is_empty());
+        assert_eq!(
+            stays_summary(&[s("2026-12-01", 1)], 3),
+            vec!["1 night: Dec 1".to_string()]
+        );
+    }
+
+    #[test]
+    fn links_for_a_chosen_stay() {
+        let stay = ("2026-12-03".to_string(), "2026-12-10".to_string());
+        assert_eq!(
+            listing_url_for(POBLENOU, 42, Some(&stay)),
+            "https://www.airbnb.es/rooms/42?adults=4&children=1&infants=1&check_in=2026-12-03&check_out=2026-12-10"
+        );
+        // A fixed-date search's own dates are replaced, not duplicated.
+        let fixed =
+            "https://www.airbnb.com/s/x/homes?checkin=2026-11-01&checkout=2026-11-05&adults=2";
+        assert_eq!(
+            listing_url_for(fixed, 1, Some(&stay)),
+            "https://www.airbnb.com/rooms/1?adults=2&check_in=2026-12-03&check_out=2026-12-10"
+        );
     }
 }

@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 
-use crate::airbnb::{self, Fetcher, Verdict};
+use crate::airbnb::{self, Fetcher, Flex, Verdict};
 use crate::util::{esc, now_ts};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -67,8 +67,9 @@ pub fn sample_search_url() -> String {
     )
 }
 
-/// Fetches the first result page of `url` and runs one calendar check.
-pub fn check_search(fetcher: &Fetcher, label: &str, url: &str) -> Vec<Check> {
+/// Fetches the first result page of `url` and runs one calendar check
+/// (for flexible searches, the search for free stays).
+pub fn check_search(fetcher: &Fetcher, label: &str, url: &str, flex: Option<&Flex>) -> Vec<Check> {
     let search = format!("Airbnb search {label}");
     let scan = match fetcher.fetch_all(url, 1) {
         Ok(scan) => scan,
@@ -99,6 +100,45 @@ pub fn check_search(fetcher: &Fetcher, label: &str, url: &str) -> Vec<Check> {
         )
     }];
     let calendar = format!("Calendar check {label}");
+    if let Some(flex) = flex {
+        let Some(first) = scan.listings.first() else {
+            checks.push(Check::new(
+                Status::Warn,
+                &calendar,
+                "skipped: no listings on page 1",
+            ));
+            return checks;
+        };
+        checks.push(
+            match fetcher.free_stays(url, first.id, flex, crate::util::today()) {
+                Ok(w) if w.is_empty() => Check::new(
+                    Status::Ok,
+                    &calendar,
+                    format!(
+                        "works (listing {}: no free stay of {})",
+                        first.id,
+                        airbnb::flex_label(flex)
+                    ),
+                ),
+                Ok(w) => Check::new(
+                    Status::Ok,
+                    &calendar,
+                    format!(
+                        "works (listing {}: {} free stays, {})",
+                        first.id,
+                        w.len(),
+                        airbnb::stays_summary(&w, 1)[0]
+                    ),
+                ),
+                Err(why) => Check::new(
+                    Status::Fail,
+                    &calendar,
+                    format!("{why}. Alerts still arrive but say \"couldn't confirm\""),
+                ),
+            },
+        );
+        return checks;
+    }
     let Some(stay) = wanted else {
         checks.push(Check::new(
             Status::Warn,
@@ -144,12 +184,15 @@ pub struct Row {
     pub rating: String,
     /// "your dates", "FREE", "BOOKED (…)", "UNKNOWN (…)" or "OTHER DATES a..b".
     pub status: String,
+    /// Flexible searches: the first free stay, which the link opens.
+    pub stay: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Breakdown {
     pub url: String,
     pub stay: Option<(String, String)>,
+    pub flex: Option<Flex>,
     pub total: usize,
     pub exact: usize,
     pub complete: bool,
@@ -157,21 +200,44 @@ pub struct Breakdown {
 }
 
 /// Every result of a search with its status; up to `max_verify` listings for
-/// the searched dates get a live calendar check.
-pub fn breakdown(fetcher: &Fetcher, url: &str, pages: u32, max_verify: usize) -> Result<Breakdown> {
+/// the searched dates get a live calendar check (for flexible searches: a
+/// search for every free stay).
+pub fn breakdown(
+    fetcher: &Fetcher,
+    url: &str,
+    flex: Option<&Flex>,
+    pages: u32,
+    max_verify: usize,
+) -> Result<Breakdown> {
     let stay = airbnb::search_dates(url);
     let scan = fetcher.fetch_all(url, pages.max(1))?;
     let mut verified = 0;
     let mut rows = Vec::new();
     let mut exact = 0;
     for l in &scan.listings {
+        let mut first_stay = None;
         let status = if !l.matches_dates(stay.as_ref()) {
             let (a, b) = l.dates.clone().unwrap_or_default();
             format!("OTHER DATES {a}..{b}")
         } else {
             exact += 1;
-            match &stay {
-                Some(s) if verified < max_verify => {
+            match (&stay, flex) {
+                (None, Some(f)) if verified < max_verify => {
+                    verified += 1;
+                    match fetcher.free_stays(url, l.id, f, crate::util::today()) {
+                        Ok(w) if w.is_empty() => {
+                            format!("BOOKED (no free stay of {})", airbnb::flex_label(f))
+                        }
+                        Ok(w) => {
+                            let (d, n) = w[0];
+                            first_stay =
+                                Some((airbnb::date_string(d), airbnb::date_string(d + n as i64)));
+                            format!("FREE {}", airbnb::stays_summary(&w, 2).join("; "))
+                        }
+                        Err(why) => format!("UNKNOWN ({why})"),
+                    }
+                }
+                (Some(s), _) if verified < max_verify => {
                     verified += 1;
                     match fetcher.verify(url, l.id, s) {
                         Verdict::Available => "FREE".to_string(),
@@ -192,11 +258,13 @@ pub fn breakdown(fetcher: &Fetcher, url: &str, pages: u32, max_verify: usize) ->
             price: l.price.clone(),
             rating: l.rating.clone(),
             status,
+            stay: first_stay,
         });
     }
     Ok(Breakdown {
         url: url.to_string(),
         stay,
+        flex: flex.cloned(),
         total: scan.listings.len(),
         exact,
         complete: scan.complete,
@@ -205,7 +273,22 @@ pub fn breakdown(fetcher: &Fetcher, url: &str, pages: u32, max_verify: usize) ->
 }
 
 impl Breakdown {
+    fn link(&self, r: &Row) -> String {
+        airbnb::listing_url_for(&self.url, r.id, r.stay.as_ref())
+    }
+
     pub fn summary(&self) -> String {
+        if self.flex.is_some() {
+            return format!(
+                "{} listings{}",
+                self.total,
+                if self.complete {
+                    ""
+                } else {
+                    " (more pages not read)"
+                }
+            );
+        }
         format!(
             "{} listings, {} for your dates{}",
             self.total,
@@ -224,6 +307,12 @@ impl Breakdown {
         if let Some(stay) = &self.stay {
             out.push_str(&format!("📅 {}\n", esc(&airbnb::stay_label(stay))));
         }
+        if let Some(flex) = &self.flex {
+            out.push_str(&format!(
+                "📅 Flexible: {}\n",
+                esc(&airbnb::flex_label(flex))
+            ));
+        }
         out.push_str(&format!("{}\n", esc(&self.summary())));
         for r in self.rows.iter().take(limit) {
             let icon = match r.status.split_whitespace().next().unwrap_or("") {
@@ -235,7 +324,7 @@ impl Breakdown {
             };
             out.push_str(&format!(
                 "\n{icon} <a href=\"{}\">{}</a> — {}",
-                esc(&airbnb::listing_url(&self.url, r.id)),
+                esc(&self.link(r)),
                 esc(&crate::util::truncate(&r.name, 60)),
                 esc(&r.status)
             ));
@@ -243,10 +332,12 @@ impl Breakdown {
         if self.rows.len() > limit {
             out.push_str(&format!("\n…and {} more", self.rows.len() - limit));
         }
-        out.push_str(
+        out.push_str(if self.flex.is_some() {
+            "\n\n🟢 free stays found · 🔴 no free stay · 🟡 couldn't check"
+        } else {
             "\n\n🟢 free for your dates · 🔴 listed but booked · ⚪ only other dates · \
-             🟡 couldn't check",
-        );
+             🟡 couldn't check"
+        });
         out
     }
 }
@@ -262,6 +353,7 @@ mod tests {
             price: String::new(),
             rating: String::new(),
             status: status.into(),
+            stay: None,
         }
     }
 
@@ -270,6 +362,7 @@ mod tests {
         let b = Breakdown {
             url: "https://www.airbnb.com/s/x/homes?checkin=2026-11-10&checkout=2026-11-15".into(),
             stay: Some(("2026-11-10".into(), "2026-11-15".into())),
+            flex: None,
             total: 5,
             exact: 4,
             complete: false,

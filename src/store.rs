@@ -27,6 +27,9 @@ pub struct Search {
     /// Per-search check interval; `None` uses the config default.
     #[serde(default)]
     pub interval_minutes: Option<u64>,
+    /// Flexible searches: stay lengths to look for, overriding the link's.
+    #[serde(default)]
+    pub nights: Option<(u32, u32)>,
     /// Version of the `seen` semantics; older searches are re-baselined silently.
     #[serde(default)]
     pub schema: u32,
@@ -40,8 +43,22 @@ pub struct Search {
     pub failures: u32,
 }
 
-/// Current meaning of `Search::seen` (2: exact-date matches only).
-pub const SCHEMA: u32 = 2;
+impl Search {
+    /// The flexible-dates part of this search (with `/nights` applied), if any.
+    pub fn flex(&self, today: i64) -> Option<crate::airbnb::Flex> {
+        let mut f = crate::airbnb::flexible(&self.url, today)?;
+        if let Some((a, b)) = self.nights {
+            f.min_nights = a;
+            f.max_nights = b;
+        }
+        Some(f)
+    }
+}
+
+/// Version of a search's saved state. 2: `seen` holds exact-date matches
+/// only. 3: flexible searches check calendars for free stays (older flexible
+/// searches get a one-time notice about it).
+pub const SCHEMA: u32 = 3;
 
 #[derive(Serialize, Deserialize, Debug, Default)]
 struct Data {
@@ -91,6 +108,7 @@ impl Store {
             seen: BTreeSet::new(),
             gone: BTreeMap::new(),
             interval_minutes: None,
+            nights: None,
             schema: SCHEMA,
             created_at: crate::util::now_ts(),
             last_check: 0,
@@ -272,5 +290,22 @@ mod tests {
             Store::load(&p).unwrap().get(1).unwrap().gone.get(&7),
             Some(&123)
         );
+    }
+
+    #[test]
+    fn flexible_nights_override() {
+        let mut st = Store::load(&tmp("flexnights")).unwrap();
+        let url = "https://www.airbnb.com/s/x/homes?date_picker_type=flexible_dates&flexible_trip_dates[]=march";
+        let id = st.add(1, "f".into(), url.into()).id;
+        let today = 20_000; // 2024-10-04
+        assert_eq!(st.get(id).unwrap().flex(today).unwrap().min_nights, 7);
+        st.get_mut(id).unwrap().nights = Some((5, 15));
+        let f = st.get(id).unwrap().flex(today).unwrap();
+        assert_eq!((f.min_nights, f.max_nights), (5, 15));
+        assert_eq!(f.months, vec![(2025, 3)]);
+        let fixed = st
+            .add(1, "x".into(), "https://www.airbnb.com/s/x/homes".into())
+            .id;
+        assert!(st.get(fixed).unwrap().flex(today).is_none());
     }
 }

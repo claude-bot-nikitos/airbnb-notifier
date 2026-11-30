@@ -57,6 +57,7 @@ for your dates, after checking its calendar — or when a place that was booked 
 /check — check all your searches now\n\
 /every <i>id</i> <i>minutes</i> — how often to check a search (e.g. /every 1 5)\n\
 /test <i>id</i> — show every result now: free / booked / other dates\n\
+/nights <i>id</i> <i>min</i> <i>max</i> — flexible searches: stay lengths to look for (e.g. /nights 1 5 15)\n\
 /selftest — check that Airbnb access and calendar checks work\n\
 /rename <i>id</i> <i>name</i>, /pause <i>id</i>, /resume <i>id</i>, /delete <i>id</i>\n\n\
 You can have as many searches as you like.";
@@ -201,6 +202,20 @@ impl<A: Api> Bot<A> {
                         Err(_) => self.say(chat_id, "Usage: /rename <i>id</i> <i>new name</i>"),
                     }
                 }
+                "nights" => {
+                    let mut parts = args.split_whitespace();
+                    let id = parts
+                        .next()
+                        .and_then(|s| s.trim_start_matches('#').parse::<u32>().ok());
+                    let rest: Vec<&str> = parts.collect();
+                    let msg = match id {
+                        Some(id) if !rest.is_empty() => self.set_nights(chat_id, id, &rest),
+                        _ => "Usage: /nights <i>id</i> <i>min</i> [<i>max</i>], e.g. /nights 3 5 15, \
+                              or /nights <i>id</i> default"
+                            .to_string(),
+                    };
+                    self.say(chat_id, &msg);
+                }
                 "every" => {
                     let mut parts = args.split_whitespace();
                     let id = parts
@@ -257,10 +272,19 @@ impl<A: Api> Bot<A> {
             search.name
         );
         self.pending_rename.insert(chat_id, search.id);
+        let flexible = match search.flex(crate::util::today()) {
+            Some(f) => format!(
+                "📅 Flexible search: {}. For each listing I check its calendar for every free stay \
+                 like that. Change the length with /nights {} <i>min</i> <i>max</i>.\n",
+                esc(&crate::airbnb::flex_label(&f)),
+                search.id
+            ),
+            None => String::new(),
+        };
         self.say(
             chat_id,
             &format!(
-                "🆕 Search <b>#{}</b> created: <b>{}</b>\n\
+                "🆕 Search <b>#{}</b> created: <b>{}</b>\n{flexible}\
                  I'm loading the current listings now — you'll only get notified about ones that appear later.\n\n\
                  ✏️ Send me a name for this search, or just ignore this to keep “{}”.",
                 search.id,
@@ -360,14 +384,21 @@ impl<A: Api> Bot<A> {
     /// Live checks of this chat's searches (or a sample one).
     fn selftest(&self, chat_id: i64) {
         self.say(chat_id, "🔎 Running self-test against Airbnb…");
-        let searches: Vec<(String, String)> = {
+        let today = crate::util::today();
+        let searches: Vec<(String, String, Option<crate::airbnb::Flex>)> = {
             let store = self.store.lock().unwrap();
             store
                 .for_chat(chat_id)
                 .into_iter()
                 .filter(|s| !s.paused)
                 .take(5)
-                .map(|s| (format!("#{} {}", s.id, s.name), s.url.clone()))
+                .map(|s| {
+                    (
+                        format!("#{} {}", s.id, s.name),
+                        s.url.clone(),
+                        s.flex(today),
+                    )
+                })
                 .collect()
         };
         let mut checks = vec![crate::diag::Check::new(
@@ -381,10 +412,16 @@ impl<A: Api> Bot<A> {
                 &self.fetcher,
                 "(sample: Lisbon)",
                 &url,
+                None,
             ));
         }
-        for (label, url) in &searches {
-            checks.extend(crate::diag::check_search(&self.fetcher, label, url));
+        for (label, url, flex) in &searches {
+            checks.extend(crate::diag::check_search(
+                &self.fetcher,
+                label,
+                url,
+                flex.as_ref(),
+            ));
         }
         let verdict = if crate::diag::passed(&checks) {
             "All good."
@@ -411,10 +448,60 @@ impl<A: Api> Bot<A> {
         };
         self.say(chat_id, &format!("🔎 Checking #{id} on Airbnb…"));
         let pages = self.last_config.as_ref().map_or(1, |c| c.max_pages);
-        match crate::diag::breakdown(&self.fetcher, &s.url, pages, 10) {
+        let flex = s.flex(crate::util::today());
+        match crate::diag::breakdown(&self.fetcher, &s.url, flex.as_ref(), pages, 10) {
             Ok(b) => self.say(chat_id, &b.html(&format!("#{id} {}", s.name), 30)),
             Err(e) => self.say(chat_id, &format!("❌ {}", esc(&format!("{e:#}")))),
         }
+    }
+
+    fn set_nights(&self, chat_id: i64, id: u32, args: &[&str]) -> String {
+        let value = match args {
+            ["default"] => None,
+            [a] | [a, _] => {
+                let min = a.parse::<u32>().ok();
+                let max = match args.get(1) {
+                    Some(b) => b.parse::<u32>().ok(),
+                    None => min,
+                };
+                match (min, max) {
+                    (Some(a), Some(b))
+                        if (1..=MAX_NIGHTS).contains(&a) && (a..=MAX_NIGHTS).contains(&b) =>
+                    {
+                        Some((a, b))
+                    }
+                    _ => {
+                        return format!(
+                            "Nights must be 1–{MAX_NIGHTS}, min ≤ max, e.g. /nights {id} 5 15"
+                        );
+                    }
+                }
+            }
+            _ => {
+                return format!(
+                    "Usage: /nights {id} <i>min</i> [<i>max</i>], or /nights {id} default"
+                );
+            }
+        };
+        let today = crate::util::today();
+        let mut store = self.store.lock().unwrap();
+        let Some(s) = store.owned_mut(chat_id, id) else {
+            return format!("No search #{id}. See /list");
+        };
+        if s.flex(today).is_none() {
+            return format!(
+                "Search <b>#{id}</b> has fixed dates, so its length is set by the link. \
+                 /nights is for flexible searches (\"a week in December\")."
+            );
+        }
+        s.nights = value;
+        let label = s
+            .flex(today)
+            .map(|f| crate::airbnb::flex_label(&f))
+            .unwrap_or_default();
+        let name = esc(&s.name);
+        self.save(&store);
+        format!("🌙 <b>#{id} {name}</b> now looks for: {}", esc(&label))
     }
 
     fn set_interval(&self, chat_id: i64, id: u32, minutes: &str) -> String {
@@ -536,6 +623,9 @@ fn ago(ts: i64) -> String {
     }
 }
 
+/// Longest stay `/nights` accepts.
+pub const MAX_NIGHTS: u32 = 60;
+
 /// Shortest per-search interval; faster checks risk getting blocked.
 pub const MIN_INTERVAL_MINUTES: u64 = 2;
 
@@ -561,6 +651,12 @@ pub fn card(s: &Search) -> String {
     );
     if let Some(stay) = crate::airbnb::search_dates(&s.url) {
         text.push_str(&format!("\n📅 {}", esc(&crate::airbnb::stay_label(&stay))));
+    } else if let Some(flex) = s.flex(crate::util::today()) {
+        text.push_str(&format!(
+            "\n📅 Flexible: {} (change with /nights {} <i>min</i> <i>max</i>)",
+            esc(&crate::airbnb::flex_label(&flex)),
+            s.id
+        ));
     }
     if let Some(err) = &s.last_error {
         text.push_str(&format!("\n⚠️ Last error: {}", esc(err)));
@@ -921,6 +1017,7 @@ pub mod tests {
             failures: 0,
             gone: Default::default(),
             interval_minutes: None,
+            nights: None,
             schema: crate::store::SCHEMA,
         };
         let c = card(&s);
@@ -982,5 +1079,65 @@ pub mod tests {
         bot.handle(msg("/every 1 default", 7));
         assert!(last_sent(&bot).contains("default interval again"));
         assert_eq!(bot.store.lock().unwrap().all()[0].interval_minutes, None);
+    }
+
+    #[test]
+    fn nights_command() {
+        let (mut bot, _rx) = setup("nights");
+        bot.handle(msg(
+            "https://www.airbnb.com/s/BCN/homes?date_picker_type=flexible_dates&flexible_trip_dates%5B%5D=december&flexible_trip_lengths%5B%5D=one_week",
+            7,
+        ));
+        assert!(
+            last_sent(&bot).contains("Flexible search: Dec"),
+            "{}",
+            last_sent(&bot)
+        );
+        assert!(last_sent(&bot).contains("/nights 1"));
+        bot.handle(msg(
+            "https://www.airbnb.com/s/Rome/homes?checkin=2026-12-01&checkout=2026-12-05",
+            7,
+        ));
+        for (cmd, expect) in [
+            ("/nights", "Usage: /nights"),
+            ("/nights 1", "Usage: /nights"),
+            ("/nights 1 0", "Nights must be 1–60"),
+            ("/nights 1 9 5", "Nights must be 1–60"),
+            ("/nights 1 5 99", "Nights must be 1–60"),
+            ("/nights 1 x", "Nights must be 1–60"),
+            ("/nights 1 1 2 3", "Usage: /nights 1"),
+            ("/nights 9 5", "No search #9"),
+            ("/nights 2 5", "has fixed dates"),
+            ("/nights #1 5 15", "now looks for: Dec"),
+        ] {
+            bot.handle(msg(cmd, 7));
+            assert!(
+                last_sent(&bot).contains(expect),
+                "{cmd} → {}",
+                last_sent(&bot)
+            );
+        }
+        assert!(last_sent(&bot).contains("· 5–15 nights"));
+        assert_eq!(bot.store.lock().unwrap().all()[0].nights, Some((5, 15)));
+        bot.handle(msg("/nights 1 4", 7));
+        assert!(last_sent(&bot).contains("· 4 nights"));
+        bot.handle(msg("/list", 7));
+        let cards: Vec<String> = bot
+            .api
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|m| m.1.clone())
+            .collect();
+        assert!(
+            cards
+                .iter()
+                .any(|c| c.contains("📅 Flexible: Dec") && c.contains("4 nights")),
+            "{cards:?}"
+        );
+        bot.handle(msg("/nights 1 default", 7));
+        assert!(last_sent(&bot).contains("· 7 nights"));
+        assert_eq!(bot.store.lock().unwrap().all()[0].nights, None);
     }
 }

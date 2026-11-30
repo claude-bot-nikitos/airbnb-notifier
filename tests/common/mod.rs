@@ -269,6 +269,8 @@ pub struct FakeAirbnb {
     pub booked: Arc<Mutex<HashSet<u64>>>,
     /// When set, the calendar API fails with HTTP 500.
     pub calendar_down: Arc<Mutex<bool>>,
+    /// Single booked days per listing ("YYYY-MM-DD").
+    pub booked_days: Arc<Mutex<std::collections::HashMap<u64, HashSet<String>>>>,
     /// When set, every request gets this status code.
     pub fail_with: Arc<Mutex<Option<u16>>>,
 }
@@ -280,13 +282,15 @@ impl FakeAirbnb {
         let booked = Arc::new(Mutex::new(HashSet::new()));
         let fail_with = Arc::new(Mutex::new(None));
         let calendar_down = Arc::new(Mutex::new(false));
+        let booked_days = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let server = {
-            let (listings, other_dates, booked, fail_with, calendar_down) = (
+            let (listings, other_dates, booked, fail_with, calendar_down, booked_days) = (
                 listings.clone(),
                 other_dates.clone(),
                 booked.clone(),
                 fail_with.clone(),
                 calendar_down.clone(),
+                booked_days.clone(),
             );
             MockServer::start(move |req| {
                 if let Some(code) = *fail_with.lock().unwrap() {
@@ -296,7 +300,7 @@ impl FakeAirbnb {
                     if *calendar_down.lock().unwrap() {
                         return Response::status(500, "oops");
                     }
-                    return calendar(req, &booked.lock().unwrap());
+                    return calendar(req, &booked.lock().unwrap(), &booked_days.lock().unwrap());
                 }
                 let all = listings.lock().unwrap().clone();
                 let pages = all.len().div_ceil(per_page).max(1);
@@ -330,6 +334,7 @@ impl FakeAirbnb {
             booked,
             fail_with,
             calendar_down,
+            booked_days,
         }
     }
 
@@ -513,9 +518,14 @@ pub fn bin_command() -> std::process::Command {
     }
 }
 
-/// Fake PdpAvailabilityCalendar: two months from the requested one; every day
-/// is free unless the listing is booked. Requires the page's API key.
-pub fn calendar(req: &Request, booked: &HashSet<u64>) -> Response {
+/// Fake PdpAvailabilityCalendar: `count` months from the requested one; every
+/// day is free unless the listing or that day is booked. Requires the page's
+/// API key.
+pub fn calendar(
+    req: &Request,
+    booked: &HashSet<u64>,
+    booked_days: &std::collections::HashMap<u64, HashSet<String>>,
+) -> Response {
     if req.header("X-Airbnb-Api-Key") != Some(FAKE_API_KEY) {
         return Response::status(403, "bad key");
     }
@@ -529,13 +539,17 @@ pub fn calendar(req: &Request, booked: &HashSet<u64>) -> Response {
         vars["request"]["year"].as_i64().unwrap(),
         vars["request"]["month"].as_i64().unwrap(),
     );
-    let free = !booked.contains(&id);
+    let count = vars["request"]["count"].as_i64().unwrap_or(2);
+    let no_days = HashSet::new();
+    let days_off = booked_days.get(&id).unwrap_or(&no_days);
     let mut months = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..count {
         let days: Vec<Value> = (1..=31)
             .map(|d| {
+                let date = format!("{year:04}-{month:02}-{d:02}");
+                let free = !booked.contains(&id) && !days_off.contains(&date);
                 json!({
-                    "calendarDate": format!("{year:04}-{month:02}-{d:02}"),
+                    "calendarDate": date,
                     "available": free,
                     "availableForCheckin": free,
                     "availableForCheckout": true,

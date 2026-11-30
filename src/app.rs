@@ -104,12 +104,14 @@ pub fn test(path: &Path, url: &str, pages: u32, verify: bool, out: &mut dyn Writ
     let url = fetcher.resolve(url)?;
     writeln!(out, "Search URL: {url}")?;
     writeln!(out, "Default name: {}", airbnb::default_name(&url))?;
-    match airbnb::search_dates(&url) {
-        Some(stay) => writeln!(out, "Dates: {}", airbnb::stay_label(&stay))?,
-        None => writeln!(out, "Dates: none (flexible search, nothing to verify)")?,
+    let flex = airbnb::flexible(&url, crate::util::today());
+    match (airbnb::search_dates(&url), &flex) {
+        (Some(stay), _) => writeln!(out, "Dates: {}", airbnb::stay_label(&stay))?,
+        (None, Some(f)) => writeln!(out, "Dates: flexible, {}", airbnb::flex_label(f))?,
+        (None, None) => writeln!(out, "Dates: none (nothing to verify)")?,
     }
     let max_verify = if verify { usize::MAX } else { 0 };
-    let b = diag::breakdown(&fetcher, &url, pages, max_verify)?;
+    let b = diag::breakdown(&fetcher, &url, flex.as_ref(), pages, max_verify)?;
     writeln!(out, "Found {}:", b.summary())?;
     for r in &b.rows {
         writeln!(
@@ -185,13 +187,20 @@ pub fn selftest(path: &Path, out: &mut dyn Write) -> Result<bool> {
             return report(&checks, out);
         }
     };
-    let searches: Vec<(String, String)> = match Store::load(&cfg.data_file) {
+    let today = crate::util::today();
+    let searches: Vec<(String, String, Option<airbnb::Flex>)> = match Store::load(&cfg.data_file) {
         Ok(st) => st
             .all()
             .iter()
             .filter(|s| !s.paused)
             .take(5)
-            .map(|s| (format!("#{} {}", s.id, s.name), s.url.clone()))
+            .map(|s| {
+                (
+                    format!("#{} {}", s.id, s.name),
+                    s.url.clone(),
+                    s.flex(today),
+                )
+            })
             .collect(),
         Err(e) => {
             checks.push(Check::new(Status::Fail, "Searches", format!("{e:#}")));
@@ -203,10 +212,11 @@ pub fn selftest(path: &Path, out: &mut dyn Write) -> Result<bool> {
             &fetcher,
             "(sample: Lisbon)",
             &diag::sample_search_url(),
+            None,
         ));
     }
-    for (label, url) in &searches {
-        checks.extend(diag::check_search(&fetcher, label, url));
+    for (label, url, flex) in &searches {
+        checks.extend(diag::check_search(&fetcher, label, url, flex.as_ref()));
     }
     report(&checks, out)
 }
