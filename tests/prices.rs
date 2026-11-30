@@ -41,7 +41,8 @@ const TODAY: &str = "2026-12-20";
 #[test]
 fn prices_every_free_stay() {
     let fake = FakeAirbnb::start(&[], 10);
-    // 24 Dec booked: only check-ins 25–31 Dec fit (from 20 Dec on, 5–6 nights).
+    // 24 Dec booked: only check-ins from 25 Dec fit (from 20 Dec on, 5–6
+    // nights, out by 1 Jan).
     fake.booked_days
         .lock()
         .unwrap()
@@ -55,9 +56,12 @@ fn prices_every_free_stay() {
     );
     assert_eq!(scan.name.as_deref(), Some("Flat 7 & terrace"));
     assert!(!scan.unfiltered);
-    // 25–31 Dec × 5–6 nights = 14 stays; checkouts in January are known.
-    assert_eq!(scan.candidates, 14);
-    assert_eq!(scan.quotes.len(), 14);
+    // 25–27 Dec × 5 nights + 25–26 Dec × 6 nights.
+    assert_eq!(scan.candidates, 5);
+    assert_eq!(scan.quotes.len(), 5);
+    assert_eq!(scan.planned.len(), 5);
+    assert_eq!(scan.nights.get(&day("2026-12-24")), Some(&false));
+    assert_eq!(scan.nights.get(&day("2026-12-25")), Some(&true));
     let rate = nightly(7) as f64;
     for (d, n, q) in &scan.quotes {
         assert!(*d >= day("2026-12-25"), "{}", airbnb::date_string(*d));
@@ -80,11 +84,11 @@ fn prices_every_free_stay() {
         h.contains("Dec 2026 · 5–6 nights · 4 adults, 1 child"),
         "{h}"
     );
-    assert!(h.contains("Quoted 14 of 14 possible stays"), "{h}");
+    assert!(h.contains("Quoted 5 of 5 possible stays"), "{h}");
     // Every arrival costs the same per length, so all are listed.
     assert!(h.contains("• 5n <a href="), "{h}");
     assert!(
-        h.contains(&format!(">25–31</a> — <b>€{}</b>", 5 * nightly(7) + 50)),
+        h.contains(&format!(">25–27</a> — <b>€{}</b>", 5 * nightly(7) + 50)),
         "{h}"
     );
     assert!(h.contains("https://www.airbnb.es/rooms/7?check_in=2026-12-25&amp;check_out=2026-12-30&amp;adults=4&amp;children=1"), "{h}");
@@ -230,14 +234,14 @@ fn without_a_calendar_every_date_is_tried() {
         &mut |_| {},
     );
     assert!(scan.unfiltered);
-    // 20–31 Dec × 5–6 nights, all answered "not available".
-    assert_eq!(scan.candidates, 24);
+    // 20–27 Dec × 5 nights + 20–26 Dec × 6 nights, all "not available".
+    assert_eq!(scan.candidates, 15);
     assert!(
         scan.quotes
             .iter()
             .all(|(_, _, q)| matches!(q, Quote::Unavailable(_)))
     );
     let h = scan.html();
-    assert!(h.contains("24 not bookable"), "{h}");
+    assert!(h.contains("15 not bookable"), "{h}");
     assert!(h.contains("No prices could be read."), "{h}");
 }

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 
 use crate::airbnb::{self, Fetcher};
 use crate::config::Config;
@@ -124,7 +124,9 @@ pub fn test(path: &Path, url: &str, pages: u32, verify: bool, out: &mut dyn Writ
 }
 
 /// `/prices` from the terminal: `args` as in the chat command.
-pub fn prices(path: &Path, args: &[&str], out: &mut dyn Write) -> Result<()> {
+/// `prices`: scans one listing, prints the report and every quote, and
+/// saves the pictures and the CSV into `save_dir`.
+pub fn prices(path: &Path, args: &[&str], save_dir: &Path, out: &mut dyn Write) -> Result<()> {
     let cfg = Config::load(path)?;
     let fetcher = fetcher(&cfg)?;
     let job = crate::prices::job_from_args(args, crate::util::today())
@@ -162,6 +164,20 @@ pub fn prices(path: &Path, args: &[&str], out: &mut dyn Write) -> Result<()> {
             crate::prices::Quote::Error(e) => format!("error: {e}"),
         };
         writeln!(out, "  {} → {} ({n}n): {status}", stay.0, stay.1)?;
+    }
+    let stem = save_dir.join(crate::price_view::file_stem(&scan));
+    let mut files = vec![(stem.with_extension("csv"), scan.csv().into_bytes())];
+    if !scan.by_arrival().is_empty() {
+        let all = save_dir.join(format!("{}-all.png", crate::price_view::file_stem(&scan)));
+        files.push((
+            stem.with_extension("png"),
+            crate::render::overview_png(&scan),
+        ));
+        files.push((all, crate::render::matrix_png(&scan)));
+    }
+    for (file, bytes) in files {
+        std::fs::write(&file, bytes).with_context(|| format!("writing {}", file.display()))?;
+        writeln!(out, "Saved {}", file.display())?;
     }
     Ok(())
 }

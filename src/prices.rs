@@ -209,18 +209,53 @@ pub struct Scan {
     pub stopped: Option<String>,
     /// The calendar couldn't be read, so every stay was tried.
     pub unfiltered: bool,
+    /// The stays that were to be quoted (calendar-approved), in order.
+    pub planned: Vec<(i64, u32)>,
+    /// Per night of the months: free in the calendar? (empty if unknown)
+    pub nights: BTreeMap<i64, bool>,
+    /// The day the scan ran (earlier check-ins are not offered).
+    pub today: i64,
 }
 
+/// The cheapest stay of one length.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Best {
+    pub nights: u32,
+    pub total: f64,
+    /// Every arrival with that total, sorted.
+    pub days: Vec<i64>,
+    pub exact: bool,
+}
+
+/// What one (check-in, nights) cell of the grid shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Cell {
+    /// Quoted: average per night and whether fees/taxes are certain.
+    Price {
+        per_night: f64,
+        exact: bool,
+    },
+    /// The calendar rules the stay out (booked night, check-in rules…).
+    Booked,
+    /// The calendar allowed it but Airbnb's booking box said no.
+    Refused,
+    Error,
+    /// Allowed but not quoted (scan stopped or capped).
+    Unchecked,
+    /// The stay would leave the months, or check in before today.
+    Outside,
+}
 impl Job {
-    /// Every (check-in, nights) of the job, from `today` on.
+    /// Every (check-in, nights) of the job, from `today` on, entirely
+    /// within the months.
     fn all_stays(&self, today: i64) -> Vec<(i64, u32)> {
         let mut out = Vec::new();
-        for &(y, m) in &self.flex.months {
-            let first = airbnb::day_number(&format!("{y:04}-{m:02}-01")).expect("valid date");
-            let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-            let next = airbnb::day_number(&format!("{ny:04}-{nm:02}-01")).expect("valid date");
-            for d in first.max(today)..next {
-                for n in self.flex.min_nights..=self.flex.max_nights {
+        for d in self.flex.days() {
+            if d < today {
+                continue;
+            }
+            for n in self.flex.min_nights..=self.flex.max_nights {
+                if self.flex.contains_nights(d, d + n as i64) {
                     out.push((d, n));
                 }
             }
@@ -241,14 +276,14 @@ pub fn run(
 ) -> Scan {
     let name = fetcher.listing_page(&job.host, job.listing).ok().flatten();
     let search_like = format!("https://{}/s/x/homes", job.host);
-    let (stays, unfiltered) = match fetcher.free_stays(&search_like, job.listing, &job.flex, today)
-    {
-        Ok(s) => (s, false),
-        Err(e) => {
-            log::warn!("prices: calendar for {} unavailable: {e}", job.listing);
-            (job.all_stays(today), true)
-        }
-    };
+    let (stays, nights, unfiltered) =
+        match fetcher.calendar_view(&search_like, job.listing, &job.flex, today) {
+            Ok((s, n)) => (s, n, false),
+            Err(e) => {
+                log::warn!("prices: calendar for {} unavailable: {e}", job.listing);
+                (job.all_stays(today), BTreeMap::new(), true)
+            }
+        };
     on_plan(stays.len().min(max_quotes));
     let mut quotes = Vec::new();
     let mut stopped = None;
@@ -293,7 +328,21 @@ pub fn run(
         quotes,
         stopped,
         unfiltered,
+        planned: stays,
+        nights,
+        today,
     }
+}
+
+/// "Mon".."Sun" for a day number.
+pub fn weekday(d: i64) -> &'static str {
+    ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][(d + 3).rem_euclid(7) as usize]
+}
+
+/// "Sun 13 Dec".
+pub fn day_label(d: i64) -> String {
+    let (_, m, dd) = airbnb::parse_date(&airbnb::date_string(d)).expect("valid");
+    format!("{} {dd} {}", weekday(d), MONTHS[m as usize - 1])
 }
 
 /// "3, 10–12" for check-in days (sorted) of one month, or with month names
@@ -337,7 +386,7 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-fn eur(v: f64) -> String {
+pub fn eur(v: f64) -> String {
     let whole = v.round() as i64;
     let digits = whole.to_string();
     let mut out = String::new();
@@ -362,6 +411,48 @@ impl Scan {
             .collect()
     }
 
+    /// Cheapest total per stay length, with every equally cheap arrival
+    /// (sorted) and whether all those totals are certain.
+    pub fn best_per_length(&self) -> Vec<Best> {
+        let mut by_n: BTreeMap<u32, Best> = BTreeMap::new();
+        for (d, n, total, exact) in self.priced() {
+            let e = by_n.entry(n).or_insert(Best {
+                nights: n,
+                total: f64::INFINITY,
+                days: vec![],
+                exact: true,
+            });
+            if total < e.total - 0.005 {
+                (e.total, e.days, e.exact) = (total, vec![d], exact);
+            } else if (total - e.total).abs() <= 0.005 {
+                e.days.push(d);
+                e.exact &= exact;
+            }
+        }
+        by_n.into_values()
+            .map(|mut b| {
+                b.days.sort();
+                b
+            })
+            .collect()
+    }
+
+    /// The stay with the lowest total ("budget"): (check-in, nights, total, exact).
+    pub fn budget(&self) -> Option<(i64, u32, f64, bool)> {
+        self.priced()
+            .into_iter()
+            .min_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)))
+    }
+
+    /// The stay with the lowest €/night ("value").
+    pub fn value(&self) -> Option<(i64, u32, f64, bool)> {
+        self.priced().into_iter().min_by(|a, b| {
+            (a.2 / a.1 as f64)
+                .total_cmp(&(b.2 / b.1 as f64))
+                .then(a.0.cmp(&b.0))
+        })
+    }
+
     fn count(&self, f: impl Fn(&Quote) -> bool) -> usize {
         self.quotes.iter().filter(|(_, _, q)| f(q)).count()
     }
@@ -371,6 +462,132 @@ impl Scan {
         self.job
             .guests
             .booking_url(&self.job.host, self.job.listing, &stay)
+    }
+
+    /// What the grid shows for checking in on `d` for `n` nights.
+    pub fn cell(&self, d: i64, n: u32) -> Cell {
+        if d < self.today || !self.job.flex.contains_nights(d, d + n as i64) {
+            return Cell::Outside;
+        }
+        match self.quotes.iter().find(|(qd, qn, _)| *qd == d && *qn == n) {
+            Some((_, _, Quote::Total { eur, exact })) => Cell::Price {
+                per_night: eur / n as f64,
+                exact: *exact,
+            },
+            Some((_, _, Quote::Unavailable(_))) => Cell::Refused,
+            Some((_, _, Quote::Error(_))) => Cell::Error,
+            None if self.planned.contains(&(d, n)) => Cell::Unchecked,
+            None => Cell::Booked,
+        }
+    }
+
+    /// For each check-in day with a price: the cheapest per-night stay
+    /// (per night, nights, exact).
+    pub fn by_arrival(&self) -> BTreeMap<i64, (f64, u32, bool)> {
+        let mut out: BTreeMap<i64, (f64, u32, bool)> = BTreeMap::new();
+        for (d, n, total, exact) in self.priced() {
+            let avg = total / n as f64;
+            match out.get(&d) {
+                Some(&(best, _, _)) if best <= avg + 0.005 => {}
+                _ => {
+                    out.insert(d, (avg, n, exact));
+                }
+            }
+        }
+        out
+    }
+
+    /// For each night: the lowest per-night average of a priced stay that
+    /// includes it (the script's "best stay avg").
+    pub fn best_cover(&self) -> BTreeMap<i64, f64> {
+        let mut out: BTreeMap<i64, f64> = BTreeMap::new();
+        for (d, n, total, _) in self.priced() {
+            let avg = total / n as f64;
+            for night in d..d + n as i64 {
+                let e = out.entry(night).or_insert(f64::INFINITY);
+                *e = e.min(avg);
+            }
+        }
+        out
+    }
+
+    /// Every stay of the grid as CSV, like the scanner script's.
+    pub fn csv(&self) -> String {
+        let mut out = String::from(
+            "check_in,check_out,nights,status,total_eur,average_eur,price_basis,url\n",
+        );
+        for d in self.job.flex.days() {
+            for n in self.job.flex.min_nights..=self.job.flex.max_nights {
+                let cell = self.cell(d, n);
+                if cell == Cell::Outside {
+                    continue;
+                }
+                let stay = (airbnb::date_string(d), airbnb::date_string(d + n as i64));
+                let quote = self.quotes.iter().find(|(qd, qn, _)| *qd == d && *qn == n);
+                let (status, total, avg, basis) = match quote.map(|q| &q.2) {
+                    Some(Quote::Total { eur, exact }) => (
+                        "ok",
+                        format!("{eur:.2}"),
+                        format!("{:.2}", eur / n as f64),
+                        if *exact {
+                            "total"
+                        } else {
+                            "fees/taxes unconfirmed"
+                        },
+                    ),
+                    Some(Quote::Unavailable(_)) => {
+                        ("unavailable", String::new(), String::new(), "")
+                    }
+                    Some(Quote::Error(_)) => ("error", String::new(), String::new(), ""),
+                    None if cell == Cell::Unchecked => {
+                        ("unchecked", String::new(), String::new(), "")
+                    }
+                    None => ("excluded", String::new(), String::new(), ""),
+                };
+                out.push_str(&format!(
+                    "{},{},{n},{status},{total},{avg},{basis},{}\n",
+                    stay.0,
+                    stay.1,
+                    self.link(d, n)
+                ));
+            }
+        }
+        out
+    }
+
+    /// Caption for one check-in day: every length with its price and link.
+    pub fn day_html(&self, d: i64) -> String {
+        let mut out = format!("📅 <b>Check in {}</b>\n", esc(&day_label(d)));
+        let mut any = false;
+        for n in self.job.flex.min_nights..=self.job.flex.max_nights {
+            let out_day = day_label(d + n as i64);
+            let line = match self.cell(d, n) {
+                Cell::Price { per_night, exact } => {
+                    any = true;
+                    format!(
+                        "• {n}n → {} — <a href=\"{}\"><b>{}{}</b></a> ({}/night)",
+                        esc(&out_day),
+                        esc(&self.link(d, n)),
+                        eur(per_night * n as f64),
+                        if exact { "" } else { "*" },
+                        eur(per_night)
+                    )
+                }
+                Cell::Refused => format!("• {n}n → {} — not bookable (Airbnb)", esc(&out_day)),
+                Cell::Booked => format!("• {n}n — booked"),
+                Cell::Error => format!("• {n}n — error"),
+                Cell::Unchecked => format!("• {n}n — not checked"),
+                Cell::Outside => continue,
+            };
+            out.push_str(&line);
+            out.push('\n');
+        }
+        match self.nights.get(&d) {
+            _ if any => {}
+            Some(false) => out.push_str("The night of this day is booked.\n"),
+            _ => out.push_str("No stay can start this day.\n"),
+        }
+        out
     }
 
     /// The Telegram report.
@@ -428,35 +645,17 @@ impl Scan {
             return out;
         }
 
-        // Cheapest total per length, with every equally cheap arrival.
-        let mut by_n: BTreeMap<u32, (f64, Vec<i64>, bool)> = BTreeMap::new();
-        for &(d, n, total, exact) in &priced {
-            let e = by_n.entry(n).or_insert((f64::INFINITY, vec![], true));
-            if total < e.0 - 0.005 {
-                *e = (total, vec![d], exact);
-            } else if (total - e.0).abs() <= 0.005 {
-                e.1.push(d);
-                e.2 &= exact;
-            }
-        }
-        let budget = priced
-            .iter()
-            .min_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)))
-            .copied()
-            .expect("non-empty");
-        let value = priced
-            .iter()
-            .min_by(|a, b| {
-                (a.2 / a.1 as f64)
-                    .total_cmp(&(b.2 / b.1 as f64))
-                    .then(a.0.cmp(&b.0))
-            })
-            .copied()
-            .expect("non-empty");
+        let budget = self.budget().expect("non-empty");
+        let value = self.value().expect("non-empty");
         let mark = |exact: bool| if exact { "" } else { "*" };
         out.push_str("\n<b>Best dates per length</b> (arrival days):\n");
-        for (n, (total, mut days, exact)) in by_n {
-            days.sort();
+        for Best {
+            nights: n,
+            total,
+            days,
+            exact,
+        } in self.best_per_length()
+        {
             let tag = if (total - budget.2).abs() <= 0.005 && n == budget.1 {
                 " 💰"
             } else if n == value.1 && (total - value.2).abs() <= 0.005 {
@@ -614,8 +813,42 @@ fn parse_month(s: &str, _year: i64) -> Option<Option<(i64, u32)>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A small December scan: quotes for 1–3 and 10 Dec, two stays left
+    /// unchecked, nights from 20 Dec booked.
+    pub fn sample_scan() -> Scan {
+        let q = |eur: f64, exact: bool| Quote::Total { eur, exact };
+        let quotes = vec![
+            (day("2026-12-01"), 5, q(600.0, true)),
+            (day("2026-12-02"), 5, q(600.0, true)),
+            (day("2026-12-03"), 5, q(650.0, true)),
+            (day("2026-12-10"), 5, q(600.0, true)),
+            (day("2026-12-01"), 7, q(630.0, false)),
+            (day("2026-12-02"), 7, Quote::Unavailable("no".into())),
+            (day("2026-12-03"), 7, Quote::Error("HTTP 500".into())),
+        ];
+        let mut planned: Vec<(i64, u32)> = quotes.iter().map(|(d, n, _)| (*d, *n)).collect();
+        planned.extend([(day("2026-12-04"), 5), (day("2026-12-04"), 6)]);
+        let nights = job()
+            .flex
+            .days()
+            .into_iter()
+            .map(|d| (d, d < day("2026-12-20")))
+            .collect();
+        Scan {
+            job: job(),
+            name: Some("Sunny <flat>".into()),
+            candidates: 9,
+            quotes,
+            stopped: None,
+            unfiltered: false,
+            planned,
+            nights,
+            today: day("2026-11-30"),
+        }
+    }
 
     fn day(s: &str) -> i64 {
         airbnb::day_number(s).unwrap()
@@ -862,23 +1095,7 @@ mod tests {
 
     #[test]
     fn report() {
-        let q = |eur: f64, exact: bool| Quote::Total { eur, exact };
-        let scan = Scan {
-            job: job(),
-            name: Some("Sunny <flat>".into()),
-            candidates: 9,
-            quotes: vec![
-                (day("2026-12-01"), 5, q(600.0, true)),
-                (day("2026-12-02"), 5, q(600.0, true)),
-                (day("2026-12-03"), 5, q(650.0, true)),
-                (day("2026-12-10"), 5, q(600.0, true)),
-                (day("2026-12-01"), 7, q(630.0, false)),
-                (day("2026-12-02"), 7, Quote::Unavailable("no".into())),
-                (day("2026-12-03"), 7, Quote::Error("HTTP 500".into())),
-            ],
-            stopped: None,
-            unfiltered: false,
-        };
+        let scan = sample_scan();
         let h = scan.html();
         assert!(
             h.starts_with(
@@ -956,9 +1173,96 @@ mod tests {
 
     #[test]
     fn all_stays_from_today() {
-        let stays = job().all_stays(day("2026-12-30"));
-        // 30 and 31 Dec × 5–7 nights.
-        assert_eq!(stays.len(), 6);
-        assert_eq!(stays[0], (day("2026-12-30"), 5));
+        // Stays must end by 1 Jan: from 24 Dec, 4 + 3 + 2 of 5–7 nights.
+        let stays = job().all_stays(day("2026-12-24"));
+        assert_eq!(stays.len(), 9);
+        assert_eq!(stays[0], (day("2026-12-24"), 5));
+        assert_eq!(stays.last(), Some(&(day("2026-12-27"), 5)));
+        assert!(job().all_stays(day("2026-12-30")).is_empty());
+    }
+
+    #[test]
+    fn grid_cells_and_summaries() {
+        let scan = sample_scan();
+        let d = day;
+        assert_eq!(
+            scan.cell(d("2026-12-01"), 5),
+            Cell::Price {
+                per_night: 120.0,
+                exact: true
+            }
+        );
+        assert_eq!(scan.cell(d("2026-12-02"), 7), Cell::Refused);
+        assert_eq!(scan.cell(d("2026-12-03"), 7), Cell::Error);
+        assert_eq!(scan.cell(d("2026-12-04"), 6), Cell::Unchecked);
+        assert_eq!(scan.cell(d("2026-12-05"), 5), Cell::Booked);
+        assert_eq!(
+            scan.cell(d("2026-12-28"), 5),
+            Cell::Outside,
+            "leaves December"
+        );
+        let past = Scan {
+            today: d("2026-12-02"),
+            ..scan.clone()
+        };
+        assert_eq!(past.cell(d("2026-12-01"), 5), Cell::Outside);
+
+        // Cheapest per night by arrival: 1 Dec is cheapest as 7 nights.
+        let by = scan.by_arrival();
+        assert_eq!(by.len(), 4);
+        assert_eq!(by[&d("2026-12-01")], (90.0, 7, false));
+        assert_eq!(by[&d("2026-12-03")], (130.0, 5, true));
+        // Each night: the cheapest stay covering it.
+        let cover = scan.best_cover();
+        assert_eq!(cover[&d("2026-12-07")], 90.0);
+        assert_eq!(cover[&d("2026-12-10")], 120.0);
+        assert!(
+            !cover.contains_key(&d("2026-12-08")),
+            "no priced stay has that night"
+        );
+        assert!(!cover.contains_key(&d("2026-12-20")));
+
+        let csv = scan.csv();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(
+            lines[0],
+            "check_in,check_out,nights,status,total_eur,average_eur,price_basis,url"
+        );
+        assert!(lines.contains(&"2026-12-01,2026-12-06,5,ok,600.00,120.00,total,https://www.airbnb.es/rooms/42?check_in=2026-12-01&check_out=2026-12-06&adults=2&children=0&infants=0&pets=0"), "{csv}");
+        assert!(csv.contains("2026-12-01,2026-12-08,7,ok,630.00,90.00,fees/taxes unconfirmed,"));
+        assert!(csv.contains("2026-12-02,2026-12-09,7,unavailable,,,,"));
+        assert!(csv.contains("2026-12-03,2026-12-10,7,error,,,,"));
+        assert!(csv.contains("2026-12-04,2026-12-10,6,unchecked,,,,"));
+        assert!(csv.contains("2026-12-05,2026-12-10,5,excluded,,,,"));
+        assert!(!csv.contains("\n2026-12-28,"), "outside stays are left out");
+        // 31 days × 3 lengths minus the ones leaving December (4 + 5 + 6 + … ).
+        assert_eq!(lines.len() - 1, 27 + 26 + 25);
+
+        let h = scan.day_html(d("2026-12-01"));
+        assert!(h.starts_with("📅 <b>Check in Tue 1 Dec</b>\n"), "{h}");
+        assert!(h.contains("• 5n → Sun 6 Dec — <a href="), "{h}");
+        assert!(h.contains("><b>€600</b></a> (€120/night)"), "{h}");
+        assert!(h.contains("• 6n — booked"), "{h}");
+        assert!(h.contains("<b>€630*</b></a> (€90/night)"), "{h}");
+        let h = scan.day_html(d("2026-12-02"));
+        assert!(
+            h.contains("• 7n → Wed 9 Dec — not bookable (Airbnb)"),
+            "{h}"
+        );
+        assert!(scan.day_html(d("2026-12-03")).contains("• 7n — error"));
+        assert!(
+            scan.day_html(d("2026-12-04"))
+                .contains("• 6n — not checked")
+        );
+        assert!(
+            scan.day_html(d("2026-12-21"))
+                .ends_with("The night of this day is booked.\n")
+        );
+        assert!(
+            scan.day_html(d("2026-12-05"))
+                .ends_with("No stay can start this day.\n")
+        );
+        assert_eq!(weekday(d("2026-12-13")), "Sun");
+        assert_eq!(day_label(d("2026-12-13")), "Sun 13 Dec");
     }
 }

@@ -40,34 +40,65 @@ impl Telegram {
         }
     }
 
-    /// Calls a Bot API method. Errors never include the URL, which holds the token.
-    fn call(&self, method: &str, body: Value) -> Result<Value> {
-        let url = format!("{}/bot{}/{method}", self.api_url, self.token);
-        let resp: Value = match self.agent.post(&url).send_json(body) {
-            Ok(r) => r.into_json()?,
-            Err(ureq::Error::Status(code, r)) => {
-                let desc = r
-                    .into_json::<Value>()
-                    .ok()
-                    .and_then(|v| {
-                        v.get("description")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_default();
-                return Err(anyhow!("telegram {method}: HTTP {code} {desc}"));
-            }
-            Err(ureq::Error::Transport(t)) => {
-                return Err(anyhow!("telegram {method}: transport error {:?}", t.kind()));
-            }
-        };
-        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
-            Ok(resp.get("result").cloned().unwrap_or(Value::Null))
-        } else {
-            Err(anyhow!("telegram {method} failed: {resp}"))
-        }
+    fn method_url(&self, method: &str) -> String {
+        format!("{}/bot{}/{method}", self.api_url, self.token)
     }
 
+    /// Calls a Bot API method. Errors never include the URL, which holds the token.
+    fn call(&self, method: &str, body: Value) -> Result<Value> {
+        let res = self.agent.post(&self.method_url(method)).send_json(body);
+        finish(method, res)
+    }
+
+    /// Calls a method that uploads a file: `fields` as form fields, plus
+    /// `file` = (field, file name, content type, bytes).
+    fn upload(
+        &self,
+        method: &str,
+        fields: &[(&str, String)],
+        file: (&str, &str, &str, &[u8]),
+    ) -> Result<Value> {
+        let (boundary, body) = multipart(fields, file);
+        let res = self
+            .agent
+            .post(&self.method_url(method))
+            .set(
+                "Content-Type",
+                &format!("multipart/form-data; boundary={boundary}"),
+            )
+            .send_bytes(&body);
+        finish(method, res)
+    }
+}
+
+/// Turns a Bot API response into its `result`, or an error without the URL.
+fn finish(method: &str, res: Result<ureq::Response, ureq::Error>) -> Result<Value> {
+    let resp: Value = match res {
+        Ok(r) => r.into_json()?,
+        Err(ureq::Error::Status(code, r)) => {
+            let desc = r
+                .into_json::<Value>()
+                .ok()
+                .and_then(|v| {
+                    v.get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            return Err(anyhow!("telegram {method}: HTTP {code} {desc}"));
+        }
+        Err(ureq::Error::Transport(t)) => {
+            return Err(anyhow!("telegram {method}: transport error {:?}", t.kind()));
+        }
+    };
+    if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(anyhow!("telegram {method} failed: {resp}"))
+    }
+}
+
+impl Telegram {
     pub fn get_updates(&self, offset: i64, timeout_secs: u32) -> Result<(i64, Vec<Update>)> {
         let result = self.call(
             "getUpdates",
@@ -110,6 +141,78 @@ impl Telegram {
             body["reply_markup"] = keyboard_json(kb);
         }
         self.call("sendPhoto", body).map(|_| ())
+    }
+
+    /// Uploads a PNG as a photo.
+    pub fn send_photo_png(
+        &self,
+        chat_id: i64,
+        png: &[u8],
+        caption_html: &str,
+        kb: Option<&Keyboard>,
+    ) -> Result<()> {
+        let mut fields = vec![
+            ("chat_id", chat_id.to_string()),
+            ("caption", caption_html.to_string()),
+            ("parse_mode", "HTML".to_string()),
+        ];
+        if let Some(kb) = kb {
+            fields.push(("reply_markup", keyboard_json(kb).to_string()));
+        }
+        self.upload(
+            "sendPhoto",
+            &fields,
+            ("photo", "prices.png", "image/png", png),
+        )
+        .map(|_| ())
+    }
+
+    /// Uploads a file as a document (sent uncompressed).
+    pub fn send_document(
+        &self,
+        chat_id: i64,
+        file_name: &str,
+        bytes: &[u8],
+        caption_html: &str,
+    ) -> Result<()> {
+        let fields = [
+            ("chat_id", chat_id.to_string()),
+            ("caption", caption_html.to_string()),
+            ("parse_mode", "HTML".to_string()),
+        ];
+        let mime = if file_name.ends_with(".png") {
+            "image/png"
+        } else if file_name.ends_with(".csv") {
+            "text/csv"
+        } else {
+            "application/octet-stream"
+        };
+        self.upload(
+            "sendDocument",
+            &fields,
+            ("document", file_name, mime, bytes),
+        )
+        .map(|_| ())
+    }
+
+    /// Replaces the caption (and keyboard) of a photo message.
+    pub fn edit_caption(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        caption_html: &str,
+        kb: Option<&Keyboard>,
+    ) -> Result<()> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "caption": caption_html,
+            "parse_mode": "HTML",
+        });
+        if let Some(kb) = kb {
+            body["reply_markup"] = keyboard_json(kb);
+        }
+        self.call("editMessageCaption", body).map(|_| ())
     }
 
     pub fn edit(
@@ -163,6 +266,34 @@ impl Telegram {
         )
         .map(|_| ())
     }
+}
+
+/// A multipart/form-data body; returns (boundary, body).
+fn multipart(fields: &[(&str, String)], file: (&str, &str, &str, &[u8])) -> (String, Vec<u8>) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let boundary = format!("----airbnb-notifier-{nanos:x}");
+    let mut body = Vec::new();
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    let (field, file_name, mime, bytes) = file;
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{file_name}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (boundary, body)
 }
 
 fn keyboard_json(kb: &Keyboard) -> Value {

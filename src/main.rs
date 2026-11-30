@@ -54,6 +54,9 @@ enum Command {
         /// Longest stay, nights
         #[arg(long, default_value_t = 15)]
         max: u32,
+        /// Folder for the pictures and the CSV
+        #[arg(long, default_value = ".")]
+        out: std::path::PathBuf,
     },
     /// Manage who may use the bot
     User {
@@ -115,6 +118,7 @@ fn real_main() -> Result<()> {
             month,
             min,
             max,
+            out: dir,
         } => {
             let (min, max) = (min.to_string(), max.to_string());
             let mut args = vec![listing.as_str()];
@@ -123,7 +127,7 @@ fn real_main() -> Result<()> {
             }
             args.push(&min);
             args.push(&max);
-            app::prices(&cli.config, &args, out)
+            app::prices(&cli.config, &args, &dir, out)
         }
         Command::Selftest => {
             if !app::selftest(&cli.config, out)? {

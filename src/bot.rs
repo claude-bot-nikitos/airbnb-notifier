@@ -25,6 +25,27 @@ pub trait Api: Send + Sync {
     ) -> Result<()>;
     fn edit(&self, chat_id: i64, message_id: i64, html: &str, kb: Option<&Keyboard>) -> Result<()>;
     fn answer_callback(&self, id: &str, text: &str) -> Result<()>;
+    fn send_photo_png(
+        &self,
+        chat_id: i64,
+        png: &[u8],
+        caption_html: &str,
+        kb: Option<&Keyboard>,
+    ) -> Result<()>;
+    fn send_document(
+        &self,
+        chat_id: i64,
+        file_name: &str,
+        bytes: &[u8],
+        caption_html: &str,
+    ) -> Result<()>;
+    fn edit_caption(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        caption_html: &str,
+        kb: Option<&Keyboard>,
+    ) -> Result<()>;
 }
 
 impl Api for Telegram {
@@ -45,6 +66,33 @@ impl Api for Telegram {
     }
     fn answer_callback(&self, id: &str, text: &str) -> Result<()> {
         Telegram::answer_callback(self, id, text)
+    }
+    fn send_photo_png(
+        &self,
+        chat_id: i64,
+        png: &[u8],
+        caption_html: &str,
+        kb: Option<&Keyboard>,
+    ) -> Result<()> {
+        Telegram::send_photo_png(self, chat_id, png, caption_html, kb)
+    }
+    fn send_document(
+        &self,
+        chat_id: i64,
+        file_name: &str,
+        bytes: &[u8],
+        caption_html: &str,
+    ) -> Result<()> {
+        Telegram::send_document(self, chat_id, file_name, bytes, caption_html)
+    }
+    fn edit_caption(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        caption_html: &str,
+        kb: Option<&Keyboard>,
+    ) -> Result<()> {
+        Telegram::edit_caption(self, chat_id, message_id, caption_html, kb)
     }
 }
 
@@ -76,6 +124,8 @@ pub struct Bot<A: Api> {
     last_config: Option<Config>,
     /// Set while a `/prices` scan runs (one at a time).
     prices_busy: Arc<std::sync::atomic::AtomicBool>,
+    /// Recent price scans, for the buttons under their picture.
+    pub scans: Arc<Mutex<crate::price_view::Scans>>,
 }
 
 impl<A: Api + 'static> Bot<A> {
@@ -95,6 +145,7 @@ impl<A: Api + 'static> Bot<A> {
             pending_rename: HashMap::new(),
             last_config: None,
             prices_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scans: Arc::default(),
         }
     }
 
@@ -574,10 +625,11 @@ impl<A: Api + 'static> Bot<A> {
                 esc(&job.guests.label())
             ),
         );
-        let (api, fetcher, busy) = (
+        let (api, fetcher, busy, scans) = (
             self.api.clone(),
             self.fetcher.clone(),
             self.prices_busy.clone(),
+            self.scans.clone(),
         );
         std::thread::spawn(move || {
             log::info!("prices: scanning listing {}", job.listing);
@@ -600,9 +652,7 @@ impl<A: Api + 'static> Bot<A> {
                 crate::prices::MAX_QUOTES,
                 &mut plan,
             );
-            if let Err(e) = api.send(chat_id, &scan.html(), None) {
-                log::error!("send to {chat_id} failed: {e:#}");
-            }
+            crate::price_view::deliver(&*api, chat_id, &scans, scan, now_ts());
             busy.store(false, Ordering::SeqCst);
         });
     }
@@ -650,6 +700,19 @@ impl<A: Api + 'static> Bot<A> {
     fn on_button(&mut self, chat_id: i64, message_id: i64, data: &str) -> String {
         if data.starts_with("pr:") {
             return self.prices_button(chat_id, data);
+        }
+        if ["pd:", "pb:", "pm:", "pv:"]
+            .iter()
+            .any(|p| data.starts_with(p))
+            || data == "px"
+        {
+            return crate::price_view::on_button(
+                &*self.api,
+                chat_id,
+                message_id,
+                &self.scans,
+                data,
+            );
         }
         let Some((action, id)) = data.split_once(':') else {
             return String::new();
@@ -797,6 +860,10 @@ pub mod tests {
         /// Keyboards attached to sent messages and photos.
         pub keyboards: Mutex<Vec<Keyboard>>,
         pub fail_photos: bool,
+        /// Uploaded files: (chat, file name or "photo", size, caption).
+        pub uploads: Mutex<Vec<(i64, String, usize, String)>>,
+        /// Caption edits: (chat, message, caption).
+        pub captions: Mutex<Vec<(i64, i64, String)>>,
         /// Every call fails, like Telegram being down.
         pub fail_all: bool,
     }
@@ -854,6 +921,60 @@ pub mod tests {
         }
         fn answer_callback(&self, _id: &str, _text: &str) -> Result<()> {
             self.check()
+        }
+        fn send_photo_png(
+            &self,
+            chat_id: i64,
+            png: &[u8],
+            caption: &str,
+            kb: Option<&Keyboard>,
+        ) -> Result<()> {
+            if self.fail_photos || self.fail_all {
+                return Err(anyhow::anyhow!("bad photo"));
+            }
+            if let Some(kb) = kb {
+                self.keyboards.lock().unwrap().push(kb.clone());
+            }
+            self.uploads.lock().unwrap().push((
+                chat_id,
+                "photo".into(),
+                png.len(),
+                caption.to_string(),
+            ));
+            Ok(())
+        }
+        fn send_document(
+            &self,
+            chat_id: i64,
+            file_name: &str,
+            bytes: &[u8],
+            caption: &str,
+        ) -> Result<()> {
+            self.check()?;
+            self.uploads.lock().unwrap().push((
+                chat_id,
+                file_name.to_string(),
+                bytes.len(),
+                caption.to_string(),
+            ));
+            Ok(())
+        }
+        fn edit_caption(
+            &self,
+            chat_id: i64,
+            message_id: i64,
+            caption: &str,
+            kb: Option<&Keyboard>,
+        ) -> Result<()> {
+            self.check()?;
+            if let Some(kb) = kb {
+                self.keyboards.lock().unwrap().push(kb.clone());
+            }
+            self.captions
+                .lock()
+                .unwrap()
+                .push((chat_id, message_id, caption.to_string()));
+            Ok(())
         }
     }
 

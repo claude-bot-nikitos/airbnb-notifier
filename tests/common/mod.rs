@@ -28,8 +28,70 @@ impl Request {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
+    /// The body as JSON; a multipart/form-data upload becomes an object of
+    /// its fields (numbers and JSON parsed), with each file as
+    /// {"file_name", "content_type", "size", "bytes"}.
     pub fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+        match self.form() {
+            Some(v) => v,
+            None => serde_json::from_slice(&self.body).unwrap_or(Value::Null),
+        }
+    }
+
+    fn form(&self) -> Option<Value> {
+        let ct = self.header("Content-Type")?;
+        let boundary = ct.strip_prefix("multipart/form-data; boundary=")?;
+        let sep = format!("--{boundary}");
+        let mut out = serde_json::Map::new();
+        let body = &self.body;
+        let find = |hay: &[u8], needle: &[u8], from: usize| {
+            hay[from..]
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .map(|p| p + from)
+        };
+        let mut pos = find(body, sep.as_bytes(), 0)? + sep.len();
+        loop {
+            if body[pos..].starts_with(b"--") {
+                break;
+            }
+            pos += 2; // CRLF after the boundary
+            let head_end = find(body, b"\r\n\r\n", pos)?;
+            let head = String::from_utf8_lossy(&body[pos..head_end]).to_string();
+            let start = head_end + 4;
+            let next = find(body, format!("\r\n{sep}").as_bytes(), start)?;
+            let content = &body[start..next];
+            let attr = |key: &str| {
+                let k = format!("{key}=\"");
+                let i = head.find(&k)? + k.len();
+                Some(head[i..i + head[i..].find('"')?].to_string())
+            };
+            let name = attr("name")?;
+            let value = match attr("filename") {
+                Some(file_name) => {
+                    let content_type = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Type: "))
+                        .unwrap_or_default();
+                    json!({
+                        "file_name": file_name,
+                        "content_type": content_type,
+                        "size": content.len(),
+                        "bytes": base64::engine::general_purpose::STANDARD.encode(content),
+                    })
+                }
+                None => {
+                    let text = String::from_utf8_lossy(content).to_string();
+                    serde_json::from_str::<Value>(&text)
+                        .ok()
+                        .filter(|v| v.is_number() || v.is_object())
+                        .unwrap_or(Value::String(text))
+                }
+            };
+            out.insert(name, value);
+            pos = next + 2 + sep.len();
+        }
+        Some(Value::Object(out))
     }
     /// Query parameter from the target.
     pub fn query(&self, key: &str) -> Option<String> {

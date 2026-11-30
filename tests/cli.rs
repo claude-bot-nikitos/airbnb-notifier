@@ -154,7 +154,8 @@ fn test_command_prints_listings() {
     let out = ok(&cfg, &["test", flexible, "--verify"]);
     assert!(out.contains("Dates: flexible, "), "{out}");
     assert!(out.contains("· 2 nights"), "{out}");
-    assert!(out.contains("11  [FREE 2 nights: "), "{out}");
+    assert!(out.contains("11  [FREE "), "{out}");
+    assert!(out.contains(": any 2-night stay]"), "{out}");
     assert!(out.contains("12  [BOOKED (no free stay of"), "{out}");
 
     *airbnb.fail_with.lock().unwrap() = Some(403);
@@ -247,7 +248,8 @@ fn selftest_checks_saved_searches_and_fails_loudly() {
         out.contains("✅ Calendar check #3 Week: works (listing 11: "),
         "{out}"
     );
-    assert!(out.contains(" free stays, 7 nights: "), "{out}");
+    assert!(out.contains(" free stays, "), "{out}");
+    assert!(out.contains(": any 7-night stay)"), "{out}");
     assert!(
         out.contains("⚠️ Calendar check #2 Flexible: skipped: the search has no dates"),
         "{out}"
@@ -335,6 +337,7 @@ fn selftest_reports_an_unreadable_searches_file() {
 fn prices_command() {
     let (cfg, airbnb, _tg) = selftest_setup("prices");
     airbnb.booked.lock().unwrap().insert(9);
+    let dir = common::temp_dir("prices-out");
     let out = run(
         &cfg,
         &[
@@ -346,6 +349,8 @@ fn prices_command() {
             "3",
             "--max",
             "4",
+            "--out",
+            dir.to_str().unwrap(),
         ],
     );
     assert!(out.status.success(), "{out:?}");
@@ -355,7 +360,22 @@ fn prices_command() {
         "{text}"
     );
     assert!(text.contains("Prices: Flat 3 & terrace"), "{text}");
-    assert!(text.contains("Quoted 56 of 56 possible stays"), "{text}");
+    // Every stay that ends by 1 Mar: 26 + 25.
+    assert!(text.contains("Quoted 51 of 51 possible stays"), "{text}");
+    for f in [
+        "prices-3-2030-02.png",
+        "prices-3-2030-02-all.png",
+        "prices-3-2030-02.csv",
+    ] {
+        let path = dir.join(f);
+        assert!(
+            text.contains(&format!("Saved {}", path.display())),
+            "{text}"
+        );
+        assert!(std::fs::metadata(&path).unwrap().len() > 100, "{f}");
+    }
+    let csv = std::fs::read_to_string(dir.join("prices-3-2030-02.csv")).unwrap();
+    assert_eq!(csv.lines().count(), 1 + 51);
     assert!(
         text.contains("2030-02-01 → 2030-02-04 (3n): €359.00"),
         "{text}"
@@ -363,13 +383,22 @@ fn prices_command() {
     assert!(
         String::from_utf8(out.stderr)
             .unwrap()
-            .contains("56 bookable stays to price")
+            .contains("51 bookable stays to price")
     );
     // A listing whose calendar is fully booked; bad arguments.
     let text = ok(
         &cfg,
         &[
-            "prices", "9", "--month", "2030-02", "--min", "3", "--max", "3",
+            "prices",
+            "9",
+            "--month",
+            "2030-02",
+            "--min",
+            "3",
+            "--max",
+            "3",
+            "--out",
+            dir.to_str().unwrap(),
         ],
     );
     assert!(text.contains("No bookable stay of these lengths"), "{text}");
@@ -382,7 +411,16 @@ fn prices_command() {
     let text = ok(
         &cfg,
         &[
-            "prices", "9", "--month", "2030-02", "--min", "27", "--max", "28",
+            "prices",
+            "9",
+            "--month",
+            "2030-02",
+            "--min",
+            "27",
+            "--max",
+            "28",
+            "--out",
+            dir.to_str().unwrap(),
         ],
     );
     assert!(
@@ -393,7 +431,16 @@ fn prices_command() {
     let text = ok(
         &cfg,
         &[
-            "prices", "3", "--month", "2030-02", "--min", "28", "--max", "28",
+            "prices",
+            "3",
+            "--month",
+            "2030-02",
+            "--min",
+            "28",
+            "--max",
+            "28",
+            "--out",
+            dir.to_str().unwrap(),
         ],
     );
     assert!(text.contains("(28n): error: price: HTTP 429"), "{text}");

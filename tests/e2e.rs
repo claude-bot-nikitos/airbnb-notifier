@@ -613,8 +613,9 @@ fn flexible_search_alerts_with_free_stays() {
     });
     let caption = text(&photo);
     assert!(caption.contains("📅 <b>Free stays</b>"), "{caption}");
+    // Check-ins 1–3: nights 1–9 are free, any week inside fits.
     assert!(
-        caption.contains(&format!("7 nights: {mon} 1–3")),
+        caption.contains(&format!("{mon} 1–9, out {mon} 10: any 7-night stay")),
         "{caption}"
     );
     let button = photo["reply_markup"]["inline_keyboard"][0][0]["url"]
@@ -652,7 +653,7 @@ fn flexible_search_alerts_with_free_stays() {
     );
     assert!(
         body.contains(&format!(
-            ">Flat 7</a> — FREE 2 nights: {mon} 1–8; 3 nights: {mon} 1–7"
+            ">Flat 7</a> — FREE {mon} 1–9, out {mon} 10: any 2–3-night stay"
         )),
         "{body}"
     );
@@ -749,12 +750,15 @@ fn prices_from_the_chat() {
             ) == format!("{y:04}-{m:02}-{d:02}")
         })
         .count();
+    // Stays must end by the 1st of the next month: (days − 5) + (days − 6).
+    let stays = days_in_month * 2 - 11;
     tg.wait_message(
         mark,
         ME,
-        &format!("📋 {} bookable stays to price, about", days_in_month * 2),
+        &format!("📋 {stays} bookable stays to price, about"),
     );
-    let result = tg.wait_message(mark, ME, "💶 <b>Prices: Flat 77 &amp; terrace</b>");
+    // The result: the price picture, the report as its caption, buttons.
+    let result = wait_photo(&tg, mark, "💶 <b>Prices: Flat 77 &amp; terrace</b>");
     let body = text(&result);
     assert!(
         body.contains(&format!("{mon} {y} · 6–7 nights · 3 adults, 1 child")),
@@ -767,6 +771,109 @@ fn prices_from_the_chat() {
         body.contains("https://www.airbnb.es/rooms/77?check_in="),
         "{body}"
     );
+    assert!(
+        body.ends_with("👇 Tap a check-in day for every stay from it."),
+        "{body}"
+    );
+    assert_eq!(result["photo"]["content_type"], "image/png");
+    assert!(result["photo"]["size"].as_u64().unwrap() > 10_000);
+    let rows = result["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows[0][0]["text"], format!("{} {y}", full_month(m)));
+    let buttons: Vec<(String, String)> = rows
+        .iter()
+        .flat_map(|r| r.as_array().unwrap())
+        .map(|b| {
+            (
+                b["text"].as_str().unwrap().to_string(),
+                b["callback_data"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    // Every day is priced the same here: all green, the 1st among them.
+    let first = buttons
+        .iter()
+        .find(|(t, _)| t == "🟢1")
+        .expect("day 1")
+        .1
+        .clone();
+    let key = first.split(':').nth(1).unwrap().to_string();
+    let last_row: Vec<&str> = buttons[buttons.len() - 2..]
+        .iter()
+        .map(|(t, _)| t.as_str())
+        .collect();
+    assert_eq!(last_row, ["🔢 All stays", "📄 CSV"]);
+
+    // A day: the caption lists every length from it.
+    let mark = tg.calls().len();
+    tg.user_taps(ME, &first);
+    let (_, edit) = tg.wait_for(mark, "caption edit", |m, _| m == "editMessageCaption");
+    let caption = edit["caption"].as_str().unwrap();
+    assert!(caption.contains("📅 <b>Check in "), "{caption}");
+    assert!(caption.contains("• 6n → "), "{caption}");
+    assert!(caption.contains("• 7n → "), "{caption}");
+    assert_eq!(edit["message_id"], 77);
+    let kb = edit["reply_markup"]["inline_keyboard"].to_string();
+    assert!(kb.contains("📍1"), "{kb}");
+    assert!(kb.contains(&format!("\"pb:{key}\"")), "{kb}");
+    // Back to the overview.
+    let mark = tg.calls().len();
+    tg.user_taps(ME, &format!("pb:{key}"));
+    let (_, edit) = tg.wait_for(mark, "caption edit", |m, _| m == "editMessageCaption");
+    assert!(
+        edit["caption"]
+            .as_str()
+            .unwrap()
+            .contains("Best dates per length")
+    );
+    // A day no stay can start on (too close to the month's end): shown
+    // without a colour.
+    let late = buttons
+        .iter()
+        .find(|(t, d)| d.starts_with("pd:") && t.parse::<usize>().is_ok_and(|d| d > 20))
+        .expect("an unpriced day")
+        .1
+        .clone();
+    let mark = tg.calls().len();
+    tg.user_taps(ME, &late);
+    tg.wait_for(mark, "toast", |m, b| {
+        m == "answerCallbackQuery"
+            && b["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("No 6–7-night stay can start on")
+    });
+    // The full table and the CSV.
+    let mark = tg.calls().len();
+    tg.user_taps(ME, &format!("pm:{key}"));
+    let (_, table) = tg.wait_for(mark, "table", |m, _| m == "sendPhoto");
+    assert!(text(&table).contains("Every stay: €/night"));
+    let mark = tg.calls().len();
+    tg.user_taps(ME, &format!("pv:{key}"));
+    let (_, doc) = tg.wait_for(mark, "csv", |m, _| m == "sendDocument");
+    assert_eq!(
+        doc["document"]["file_name"],
+        format!("prices-77-{y:04}-{m:02}.csv")
+    );
+    assert_eq!(doc["document"]["content_type"], "text/csv");
+    let csv = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        doc["document"]["bytes"].as_str().unwrap(),
+    )
+    .unwrap();
+    let csv = String::from_utf8(csv).unwrap();
+    assert!(
+        csv.starts_with("check_in,check_out,nights,status,"),
+        "{csv}"
+    );
+    assert_eq!(csv.lines().count(), 1 + stays);
+    // Old buttons (from before a restart) say so.
+    let mark = tg.calls().len();
+    tg.user_taps(ME, "pd:5:1");
+    tg.wait_for(mark, "toast", |m, b| {
+        m == "answerCallbackQuery" && b["text"].as_str().unwrap().contains("expired")
+    });
 
     // Bad arguments are explained.
     let mark = tg.calls().len();
@@ -797,7 +904,7 @@ fn prices_from_the_chat() {
     tg.wait_for(mark, "toast", |m, b| {
         m == "answerCallbackQuery" && b["text"] == "Getting prices…"
     });
-    let result = tg.wait_message(mark, ME, "💶 <b>Prices: Flat 5 &amp; terrace</b>");
+    let result = wait_photo(&tg, mark, "💶 <b>Prices: Flat 5 &amp; terrace</b>");
     let body = text(&result);
     assert!(
         body.contains(&format!("{mon} {y} · 2 nights · 2 adults")),
@@ -811,6 +918,18 @@ fn prices_from_the_chat() {
         m == "answerCallbackQuery" && b["text"] == "That search no longer exists"
     });
     bot.stop();
+}
+
+/// Waits for a sendPhoto whose caption contains `needle`.
+fn wait_photo(tg: &FakeTelegram, skip: usize, needle: &str) -> Value {
+    tg.wait_for(skip, needle, |m, b| {
+        m == "sendPhoto" && text(b).contains(needle)
+    })
+    .1
+}
+
+fn full_month(m: u32) -> &'static str {
+    airbnb_notifier::render::MONTH_NAMES[m as usize - 1]
 }
 
 /// "€1,112" as the report formats amounts.

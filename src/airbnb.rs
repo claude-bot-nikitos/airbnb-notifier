@@ -515,15 +515,30 @@ impl Fetcher {
         flex: &Flex,
         today: i64,
     ) -> Result<Vec<(i64, u32)>, String> {
+        self.calendar_view(search_url, listing_id, flex, today)
+            .map(|(stays, _)| stays)
+    }
+
+    /// The listing's calendar for a flexible search: every bookable stay
+    /// (as `free_stays`), and for each night of the months whether it is free.
+    #[allow(clippy::type_complexity)]
+    pub fn calendar_view(
+        &self,
+        search_url: &str,
+        listing_id: u64,
+        flex: &Flex,
+        today: i64,
+    ) -> Result<(Vec<(i64, u32)>, std::collections::BTreeMap<i64, bool>), String> {
         let (Some(&(y1, m1)), Some(&(y2, m2))) = (flex.months.first(), flex.months.last()) else {
             return Err("no months to check".into());
         };
-        // One extra month for stays that end after the last month.
+        // One extra month for the check-out day after the last month.
         let count = ((y2 - y1) * 12 + m2 as i64 - m1 as i64 + 2).clamp(1, 12);
         let json = self
             .fetch_calendar(search_url, listing_id, y1, m1, count)
             .map_err(|e| format!("{e:#}"))?;
-        stays_in_calendar(&json, flex, today)
+        let stays = stays_in_calendar(&json, flex, today)?;
+        Ok((stays, nights_in_calendar(&json, flex)))
     }
 
     fn fetch_calendar(
@@ -650,7 +665,8 @@ fn stay_check(days: &Days, start: i64, end: i64) -> Verdict {
 }
 
 /// All bookable stays of `flex` in a calendar response: check-in from
-/// `today` on, within the search's months, `min_nights..=max_nights` long.
+/// `today` on, every night within the search's months (check-out at the
+/// latest on the day after), `min_nights..=max_nights` long.
 pub fn stays_in_calendar(json: &Value, flex: &Flex, today: i64) -> Result<Vec<(i64, u32)>, String> {
     let days = calendar_days(json).ok_or("calendar: unexpected response")?;
     let mut out = Vec::new();
@@ -663,7 +679,8 @@ pub fn stays_in_calendar(json: &Value, flex: &Flex, today: i64) -> Result<Vec<(i
             }
             seen_any = true;
             for n in flex.min_nights..=flex.max_nights {
-                if stay_check(&days, d, d + n as i64) == Verdict::Available {
+                let end = d + n as i64;
+                if flex.contains_nights(d, end) && stay_check(&days, d, end) == Verdict::Available {
                     out.push((d, n));
                 }
             }
@@ -675,8 +692,28 @@ pub fn stays_in_calendar(json: &Value, flex: &Flex, today: i64) -> Result<Vec<(i
     Ok(out)
 }
 
+/// For each night of the search's months that the calendar covers: free?
+pub fn nights_in_calendar(json: &Value, flex: &Flex) -> std::collections::BTreeMap<i64, bool> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(days) = calendar_days(json) else {
+        return out;
+    };
+    for &(y, m) in &flex.months {
+        let (first, next) = month_bounds(y, m);
+        for d in first..next {
+            if let Some(v) = days.get(date_string(d).as_str()) {
+                out.insert(
+                    d,
+                    v.get("available").and_then(Value::as_bool) != Some(false),
+                );
+            }
+        }
+    }
+    out
+}
+
 /// Day numbers of the first day of a month and of the next month.
-fn month_bounds(y: i64, m: u32) -> (i64, i64) {
+pub fn month_bounds(y: i64, m: u32) -> (i64, i64) {
     let first = day_number(&format!("{y:04}-{m:02}-01")).expect("valid date");
     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
     let next = day_number(&format!("{ny:04}-{nm:02}-01")).expect("valid date");
@@ -708,6 +745,29 @@ pub struct Flex {
     pub months: Vec<(i64, u32)>,
     pub min_nights: u32,
     pub max_nights: u32,
+}
+
+impl Flex {
+    /// Whether every night of `start..end` falls in one of the months.
+    pub fn contains_nights(&self, start: i64, end: i64) -> bool {
+        (start..end).all(|night| {
+            self.months.iter().any(|&(y, m)| {
+                let (a, b) = month_bounds(y, m);
+                (a..b).contains(&night)
+            })
+        })
+    }
+
+    /// Day numbers of every day of the months, in order.
+    pub fn days(&self) -> Vec<i64> {
+        self.months
+            .iter()
+            .flat_map(|&(y, m)| {
+                let (a, b) = month_bounds(y, m);
+                a..b
+            })
+            .collect()
+    }
 }
 
 /// Reads a flexible-dates search URL. Months named without a year mean
@@ -798,70 +858,80 @@ fn nights_label(a: u32, b: u32) -> String {
     }
 }
 
-/// "Dec 3–9, 14, 20–22 · Jan 2" for check-in day numbers (sorted).
-fn arrivals_label(days: &[i64]) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let mut month: Option<(i64, u32)> = None;
-    let mut spans: Vec<(u32, u32)> = Vec::new();
-    let flush =
-        |parts: &mut Vec<String>, month: Option<(i64, u32)>, spans: &mut Vec<(u32, u32)>| {
-            if let Some((_, m)) = month {
-                let list: Vec<String> = spans
-                    .iter()
-                    .map(|&(a, b)| {
-                        if a == b {
-                            a.to_string()
-                        } else {
-                            format!("{a}–{b}")
-                        }
-                    })
-                    .collect();
-                parts.push(format!("{} {}", MONTHS[m as usize - 1], list.join(", ")));
-            }
-            spans.clear();
-        };
-    for &d in days {
-        let (y, m, day) = parse_date(&date_string(d)).expect("valid date");
-        if month != Some((y, m)) {
-            flush(&mut parts, month, &mut spans);
-            month = Some((y, m));
-        }
-        match spans.last_mut() {
-            Some(last) if last.1 + 1 == day => last.1 = day,
-            _ => spans.push((day, day)),
-        }
-    }
-    flush(&mut parts, month, &mut spans);
-    parts.join(" · ")
-}
-
-/// Summarizes free stays as lines like "7 nights: Dec 3–9, 14"; lengths with
-/// the same check-ins are merged ("5–7 nights: …"). At most `max_lines`.
+/// Summarizes free stays as blocks of free nights, e.g. "Dec 1–16, out
+/// Dec 17: any 5–15-night stay". Stays that touch or overlap form one
+/// block; "any" means every check-in day works for every length that fits.
+/// At most `max_lines`.
 pub fn stays_summary(stays: &[(i64, u32)], max_lines: usize) -> Vec<String> {
-    let mut by_nights: std::collections::BTreeMap<u32, Vec<i64>> = Default::default();
-    for &(d, n) in stays {
-        by_nights.entry(n).or_default().push(d);
-    }
-    let mut lines: Vec<(u32, u32, String)> = Vec::new();
-    for (n, mut days) in by_nights {
-        days.sort();
-        days.dedup();
-        let label = arrivals_label(&days);
-        match lines.last_mut() {
-            Some((_, hi, last)) if *hi + 1 == n && *last == label => *hi = n,
-            _ => lines.push((n, n, label)),
+    let mut sorted: Vec<(i64, i64, u32)> =
+        stays.iter().map(|&(d, n)| (d, d + n as i64, n)).collect();
+    sorted.sort();
+    // (first night, check-out, stays in the block)
+    type Block = (i64, i64, Vec<(i64, u32)>);
+    let mut blocks: Vec<Block> = Vec::new();
+    for (a, b, n) in sorted {
+        match blocks.last_mut() {
+            Some(last) if a <= last.1 => {
+                last.1 = last.1.max(b);
+                last.2.push((a, n));
+            }
+            _ => blocks.push((a, b, vec![(a, n)])),
         }
     }
-    let total = lines.len();
-    let mut out: Vec<String> = lines
-        .into_iter()
+    let total = blocks.len();
+    let mut out: Vec<String> = blocks
+        .iter()
         .take(max_lines)
-        .map(|(a, b, l)| format!("{}: {l}", nights_label(a, b)))
+        .map(|(a, b, stays)| {
+            let lo = stays.iter().map(|s| s.1).min().unwrap_or(0);
+            let hi = stays.iter().map(|s| s.1).max().unwrap_or(0);
+            // Every check-in for every length that fits in the block?
+            let span = b - a;
+            let possible: i64 = (lo..=hi).map(|n| (span - n as i64 + 1).max(0)).sum();
+            let how = if possible == stays.len() as i64 {
+                format!("any {} stay", nights_adjective(lo, hi))
+            } else {
+                format!("{} stays, not every check-in day", nights_adjective(lo, hi))
+            };
+            format!("{}, out {}: {how}", nights_range(*a, b - 1), short_date(*b))
+        })
         .collect();
     if total > max_lines {
-        out.push(format!("…and {} more lengths", total - max_lines));
+        let more = total - max_lines;
+        out.push(format!(
+            "…and {more} more free period{}",
+            if more == 1 { "" } else { "s" }
+        ));
     }
     out
+}
+
+/// "5–15-night", "7-night".
+fn nights_adjective(a: u32, b: u32) -> String {
+    if a == b {
+        format!("{a}-night")
+    } else {
+        format!("{a}–{b}-night")
+    }
+}
+
+/// "Dec 17".
+fn short_date(d: i64) -> String {
+    let (_, m, day) = parse_date(&date_string(d)).expect("valid date");
+    format!("{} {day}", MONTHS[m as usize - 1])
+}
+
+/// "Dec 1–16", "Dec 28 – Jan 3", "Dec 5".
+fn nights_range(a: i64, b: i64) -> String {
+    let (_, ma, da) = parse_date(&date_string(a)).expect("valid date");
+    let (_, mb, db) = parse_date(&date_string(b)).expect("valid date");
+    if a == b {
+        short_date(a)
+    } else if ma == mb {
+        format!("{} {da}–{db}", MONTHS[ma as usize - 1])
+    } else {
+        format!("{} – {}", short_date(a), short_date(b))
+    }
 }
 
 enum QuoteFailure {
@@ -2058,9 +2128,10 @@ mod flexible_tests {
     fn finds_every_free_stay() {
         let months = [(2026, 12), (2027, 1)];
         let today = day("2026-11-30");
-        // Everything free: every December check-in works (stays end in January).
+        // Everything free: every check-in whose 7 nights fit in December
+        // (check-out by 1 Jan), like the scanner script.
         let all = stays_in_calendar(&cal(&months, &[], |_, _| {}), &week_in_dec(), today).unwrap();
-        assert_eq!(all.len(), 31);
+        assert_eq!(all.len(), 25);
         assert!(all.iter().all(|&(_, n)| n == 7));
 
         // 10 Dec booked: check-ins 3 Dec or earlier, or 11 Dec or later.
@@ -2076,7 +2147,10 @@ mod flexible_tests {
         assert!(!got.contains(&"10".to_string()) && got.contains(&"11".to_string()));
         assert_eq!(
             stays_summary(&w, 6),
-            vec!["7 nights: Dec 1–3, 11–31".to_string()]
+            vec![
+                "Dec 1–9, out Dec 10: any 7-night stay".to_string(),
+                "Dec 11–31, out Jan 1: any 7-night stay".to_string()
+            ]
         );
 
         // Minimum stay 10 on the 20th, no check-in on Saturdays-style flags.
@@ -2120,8 +2194,8 @@ mod flexible_tests {
         assert_eq!(
             stays_summary(&w, 6),
             vec![
-                "5 nights: Dec 1, 7–31".to_string(),
-                "6 nights: Dec 7–31".to_string()
+                "Dec 1–5, out Dec 6: any 5-night stay".to_string(),
+                "Dec 7–31, out Jan 1: any 5–6-night stay".to_string()
             ]
         );
 
@@ -2154,24 +2228,25 @@ mod flexible_tests {
             s("2027-01-02", 6),
             s("2026-12-30", 8),
         ];
+        // Overlapping stays make one block of free nights; 1 Jan is
+        // missing as a check-in, so not every stay of 5–8 nights fits.
         assert_eq!(
             stays_summary(&stays, 6),
-            vec![
-                "5–6 nights: Dec 30–31 · Jan 2".to_string(),
-                "8 nights: Dec 30".to_string()
-            ]
+            vec!["Dec 30 – Jan 7, out Jan 8: 5–8-night stays, not every check-in day".to_string()]
         );
+        let mut two = stays.clone();
+        two.push(s("2027-01-20", 5));
         assert_eq!(
-            stays_summary(&stays, 1),
-            vec![
-                "5–6 nights: Dec 30–31 · Jan 2".to_string(),
-                "…and 1 more lengths".to_string()
-            ]
+            stays_summary(&two, 6)[1],
+            "Jan 20–24, out Jan 25: any 5-night stay"
         );
+        assert_eq!(stays_summary(&two, 1)[1], "…and 1 more free period");
+        two.push(s("2027-02-20", 5));
+        assert_eq!(stays_summary(&two, 1)[1], "…and 2 more free periods");
         assert!(stays_summary(&[], 3).is_empty());
         assert_eq!(
             stays_summary(&[s("2026-12-01", 1)], 3),
-            vec!["1 night: Dec 1".to_string()]
+            vec!["Dec 1, out Dec 2: any 1-night stay".to_string()]
         );
     }
 

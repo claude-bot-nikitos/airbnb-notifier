@@ -1223,7 +1223,7 @@ mod tests {
 
         let c = listing_caption("BCN", &url, &alerts[0]);
         assert!(c.contains("📅 <b>Free stays</b>"), "{c}");
-        assert!(c.contains("7 nights: Dec 3–4"), "{c}");
+        assert!(c.contains("Dec 3–10, out Dec 11: any 7-night stay"), "{c}");
         assert!(
             c.contains("(5–12 Dec 2026 · 7 nights)"),
             "price is for Airbnb's dates: {c}"
