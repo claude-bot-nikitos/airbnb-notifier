@@ -74,6 +74,8 @@ pub fn demo_scan() -> Scan {
         planned,
         nights,
         today: day("2026-11-30"),
+        // 30 Nov 2026, 19:52 UTC
+        at: 1_796_068_320,
     }
 }
 
@@ -144,6 +146,8 @@ pub fn real_scan() -> Scan {
         planned,
         nights,
         today: day("2026-11-30"),
+        // 30 Nov 2026, 19:52 UTC
+        at: 1_796_068_320,
     }
 }
 

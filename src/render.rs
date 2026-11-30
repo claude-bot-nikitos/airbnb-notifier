@@ -450,13 +450,74 @@ fn stats_line(scan: &Scan) -> String {
     s
 }
 
-/// Title, months/guests, counts; returns the y below.
-fn header(c: &mut Canvas, scan: &Scan) -> i32 {
+/// "30 Nov 2026, 19:52 UTC".
+fn checked_at(ts: i64) -> String {
+    let (y, m, d) = date_parts(ts.div_euclid(86_400));
+    let secs = ts.rem_euclid(86_400);
+    format!(
+        "{d} {} {y}, {:02}:{:02} UTC",
+        mon(m),
+        secs / 3600,
+        secs % 3600 / 60
+    )
+}
+
+/// A QR code of `data` on white at (x, y); returns its size (0 if the
+/// data doesn't fit a code).
+fn qr(c: &mut Canvas, x: i32, y: i32, data: &str, module: i32) -> i32 {
+    let Ok(code) = qrcode::QrCode::with_error_correction_level(data, qrcode::EcLevel::L) else {
+        return 0;
+    };
+    let n = code.width() as i32;
+    let quiet = 3;
+    let size = (n + 2 * quiet) * module;
+    c.rrect(x, y, size, size, 10, WHITE);
+    for (i, color) in code.to_colors().iter().enumerate() {
+        if *color == qrcode::Color::Dark {
+            let (cx, cy) = (i as i32 % n, i as i32 / n);
+            c.rect(
+                x + (quiet + cx) * module,
+                y + (quiet + cy) * module,
+                module,
+                module,
+                DARK,
+            );
+        }
+    }
+    size
+}
+
+/// Title, months/guests, the listing's address and when it was checked;
+/// with `code`, a QR code that opens the Value stay. Returns the y below.
+fn header(c: &mut Canvas, scan: &Scan, code: bool) -> i32 {
     let title = scan
         .name
         .clone()
         .unwrap_or_else(|| format!("Listing {}", scan.job.listing));
-    let max = c.w - 2 * PAD;
+    let mut max = c.w - 2 * PAD;
+    let mut qr_bottom = 0;
+    if code {
+        let target = scan
+            .value()
+            .map(|v| scan.link(v.0, v.1))
+            .unwrap_or_else(|| scan.listing_link());
+        let module = 4;
+        let size = qrcode::QrCode::with_error_correction_level(&target, qrcode::EcLevel::L)
+            .map(|q| (q.width() as i32 + 6) * module)
+            .unwrap_or(0);
+        if size > 0 {
+            let x = c.w - PAD - size;
+            qr(c, x, PAD, &target, module);
+            let label = if scan.value().is_some() {
+                "scan: ★ Value stay"
+            } else {
+                "scan: listing"
+            };
+            c.text_c(x + size / 2, PAD + size + 24, 16.0, F::Semi, MUTED, label);
+            qr_bottom = PAD + size + 30;
+            max -= size + 28;
+        }
+    }
     let lines = wrap(&title, F::Bold, 38.0, max);
     let mut y = PAD + 2;
     for (i, line) in lines.iter().take(2).enumerate() {
@@ -478,7 +539,34 @@ fn header(c: &mut Canvas, scan: &Scan) -> i32 {
         &ellipsize(&subtitle(scan), F::Regular, 23.0, max),
     );
     y += 32;
-    c.text(PAD, y, 20.0, F::Regular, FAINT, &stats_line(scan));
+    let address = format!(
+        "{}/rooms/{}",
+        scan.job.host.trim_start_matches("www."),
+        scan.job.listing
+    );
+    let e = c.text(PAD, y, 20.0, F::Semi, ACCENT, &address);
+    c.text(
+        e,
+        y,
+        20.0,
+        F::Regular,
+        FAINT,
+        &ellipsize(
+            &format!(" · checked {}", checked_at(scan.at)),
+            F::Regular,
+            20.0,
+            max - (e - PAD),
+        ),
+    );
+    y += 30;
+    c.text(
+        PAD,
+        y,
+        20.0,
+        F::Regular,
+        FAINT,
+        &ellipsize(&stats_line(scan), F::Regular, 20.0, max),
+    );
     if let Some(why) = &scan.stopped {
         y += 30;
         c.text(
@@ -490,7 +578,7 @@ fn header(c: &mut Canvas, scan: &Scan) -> i32 {
             &ellipsize(&format!("⚠ {why}"), F::Regular, 20.0, max),
         );
     }
-    y
+    y.max(qr_bottom)
 }
 
 /// The answer first: Value and Budget (or one card when one stay is both).
@@ -523,12 +611,39 @@ fn cards(c: &mut Canvas, scan: &Scan, y: i32) -> i32 {
     };
     if (b.0, b.1) == (v.0, v.1) {
         card(c, PAD, W - 2 * PAD, Badge::Both, b);
-    } else {
-        let w = (W - 2 * PAD - 16) / 2;
-        card(c, PAD, w, Badge::Value, v);
-        card(c, PAD + w + 16, w, Badge::Budget, b);
+        return y + h;
     }
-    y + h
+    let w = (W - 2 * PAD - 16) / 2;
+    card(c, PAD, w, Badge::Value, v);
+    card(c, PAD + w + 16, w, Badge::Budget, b);
+    if v.1 <= b.1 {
+        return y + h;
+    }
+    // What the better €/night costs on top of the cheapest stay.
+    let extra = v.1 - b.1;
+    let base = y + h + 34;
+    let e = c.text(PAD, base, 21.0, F::Regular, MUTED, "Value vs Budget: ");
+    let e = c.text(
+        e,
+        base,
+        21.0,
+        F::Bold,
+        TEXT,
+        &format!(
+            "+{} for {extra} more night{}",
+            eur(v.2 - b.2),
+            if extra == 1 { "" } else { "s" }
+        ),
+    );
+    c.text(
+        e,
+        base,
+        21.0,
+        F::Regular,
+        MUTED,
+        &format!(" ({} each)", eur((v.2 - b.2) / extra as f64)),
+    );
+    base
 }
 
 /// A priced check-in day in the calendar.
@@ -775,6 +890,16 @@ fn timeline(c: &mut Canvas, scan: &Scan, view: &View, mut y: i32) -> i32 {
         return y;
     }
     c.text(PAD, y, 26.0, F::Semi, ACCENT, "Best stay per length");
+    let e = c.text(PAD, y + 30, 18.0, F::Bold, ACCENT, "+€");
+    c.text(
+        e + 4,
+        y + 30,
+        18.0,
+        F::Regular,
+        FAINT,
+        "= what one more night adds",
+    );
+    y += 30;
     c.text_r(
         W - PAD,
         y,
@@ -824,6 +949,7 @@ fn timeline(c: &mut Canvas, scan: &Scan, view: &View, mut y: i32) -> i32 {
         }
     }
     y += strip_h + 34;
+    let mut prev: Option<(u32, f64)> = None;
     for b in &best {
         let d = b.days[0];
         let per = b.total / b.nights as f64;
@@ -848,6 +974,12 @@ fn timeline(c: &mut Canvas, scan: &Scan, view: &View, mut y: i32) -> i32 {
             heat(frac(per, scale)),
         );
         let price = format!("{}{}", eur(b.total), star_if(b.exact));
+        let step = match prev {
+            Some((pn, pt)) if pn + 1 == b.nights => format!(" +{}", eur(b.total - pt)),
+            Some((pn, pt)) => format!(" +{}/{}n", eur(b.total - pt), b.nights - pn),
+            None => String::new(),
+        };
+        prev = Some((b.nights, b.total));
         let mut rest = format!(" · {} · {}/n", stay_dates(d, b.nights), eur(per));
         if b.days.len() > 1 {
             rest.push_str(&format!(" · +{} dates", b.days.len() - 1));
@@ -858,6 +990,7 @@ fn timeline(c: &mut Canvas, scan: &Scan, view: &View, mut y: i32) -> i32 {
             iw + 16 + Canvas::text_width(F::Bold, 15.0, bd.label()) + 14
         });
         let text_w = Canvas::text_width(F::Bold, 19.0, &price)
+            + Canvas::text_width(F::Bold, 18.0, &step)
             + Canvas::text_width(F::Regular, 18.0, &rest)
             + if pill_w > 0 { pill_w + 10 } else { 0 };
         let tx = if bx1 + 12 + text_w <= W - PAD {
@@ -866,6 +999,7 @@ fn timeline(c: &mut Canvas, scan: &Scan, view: &View, mut y: i32) -> i32 {
             bx0 - 12 - text_w
         };
         let e = c.text(tx, y + 28, 19.0, F::Bold, TEXT, &price);
+        let e = c.text(e, y + 28, 18.0, F::Bold, ACCENT, &step);
         let e = c.text(e, y + 28, 18.0, F::Regular, MUTED, &rest);
         if let Some(bd) = badge {
             let px = e + 10;
@@ -933,7 +1067,7 @@ pub fn overview_png(scan: &Scan, view: &View) -> Vec<u8> {
     let months = scan.job.flex.months.len() as i32;
     let lengths = (scan.job.flex.max_nights - scan.job.flex.min_nights + 1) as i32;
     let mut c = Canvas::new(W, 900 + months * 760 + lengths * 42);
-    let mut y = header(&mut c, scan);
+    let mut y = header(&mut c, scan, true);
     y = cards(&mut c, scan, y + 24);
     y = calendar(&mut c, scan, view, y + 56);
     let unused = unused_free_nights(scan);
@@ -1022,7 +1156,7 @@ pub fn matrix_png(scan: &Scan) -> Vec<u8> {
     .expect("non-empty")
         + 2 * PAD;
     let mut c = Canvas::new(width, 420 + (row_h + gap_h) * days.len() as i32 + 160);
-    let mut y = header(&mut c, scan);
+    let mut y = header(&mut c, scan, false);
     y += 54;
     c.text(PAD, y, 26.0, F::Semi, ACCENT, what);
     y += 44;

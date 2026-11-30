@@ -215,6 +215,8 @@ pub struct Scan {
     pub nights: BTreeMap<i64, bool>,
     /// The day the scan ran (earlier check-ins are not offered).
     pub today: i64,
+    /// When the prices were read (unix seconds).
+    pub at: i64,
 }
 
 /// The cheapest stay of one length.
@@ -331,6 +333,7 @@ pub fn run(
         planned: stays,
         nights,
         today,
+        at: crate::util::now_ts(),
     }
 }
 
@@ -457,7 +460,19 @@ impl Scan {
         self.quotes.iter().filter(|(_, _, q)| f(q)).count()
     }
 
-    fn link(&self, d: i64, n: u32) -> String {
+    /// The listing page without dates (guests kept).
+    pub fn listing_link(&self) -> String {
+        let link = self.link(self.today, 1);
+        let (base, query) = link.split_once('?').unwrap_or((&link, ""));
+        let rest: Vec<&str> = query
+            .split('&')
+            .filter(|p| !p.starts_with("check_in=") && !p.starts_with("check_out="))
+            .collect();
+        format!("{base}?{}", rest.join("&"))
+    }
+
+    /// The booking link for checking in on `d` for `n` nights.
+    pub fn link(&self, d: i64, n: u32) -> String {
         let stay = (airbnb::date_string(d), airbnb::date_string(d + n as i64));
         self.job
             .guests
@@ -847,6 +862,7 @@ pub mod tests {
             planned,
             nights,
             today: day("2026-11-30"),
+            at: 1_796_068_320,
         }
     }
 
