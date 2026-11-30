@@ -570,41 +570,6 @@ impl Scan {
         out
     }
 
-    /// Caption for one check-in day: every length with its price and link.
-    pub fn day_html(&self, d: i64) -> String {
-        let mut out = format!("📅 <b>Check in {}</b>\n", esc(&day_label(d)));
-        let mut any = false;
-        for n in self.job.flex.min_nights..=self.job.flex.max_nights {
-            let out_day = day_label(d + n as i64);
-            let line = match self.cell(d, n) {
-                Cell::Price { per_night, exact } => {
-                    any = true;
-                    format!(
-                        "• {n}n → {} — <a href=\"{}\"><b>{}{}</b></a> ({}/night)",
-                        esc(&out_day),
-                        esc(&self.link(d, n)),
-                        eur(per_night * n as f64),
-                        if exact { "" } else { "*" },
-                        eur(per_night)
-                    )
-                }
-                Cell::Refused => format!("• {n}n → {} — not bookable (Airbnb)", esc(&out_day)),
-                Cell::Booked => format!("• {n}n — booked"),
-                Cell::Error => format!("• {n}n — error"),
-                Cell::Unchecked => format!("• {n}n — not checked"),
-                Cell::Outside => continue,
-            };
-            out.push_str(&line);
-            out.push('\n');
-        }
-        match self.nights.get(&d) {
-            _ if any => {}
-            Some(false) => out.push_str("The night of this day is booked.\n"),
-            _ => out.push_str("No stay can start this day.\n"),
-        }
-        out
-    }
-
     /// The Telegram report.
     pub fn html(&self) -> String {
         let title = self
@@ -1254,30 +1219,6 @@ pub mod tests {
         // 31 days × 3 lengths minus the ones leaving December (4 + 5 + 6 + … ).
         assert_eq!(lines.len() - 1, 27 + 26 + 25);
 
-        let h = scan.day_html(d("2026-12-01"));
-        assert!(h.starts_with("📅 <b>Check in Tue 1 Dec</b>\n"), "{h}");
-        assert!(h.contains("• 5n → Sun 6 Dec — <a href="), "{h}");
-        assert!(h.contains("><b>€600</b></a> (€120/night)"), "{h}");
-        assert!(h.contains("• 6n — booked"), "{h}");
-        assert!(h.contains("<b>€630*</b></a> (€90/night)"), "{h}");
-        let h = scan.day_html(d("2026-12-02"));
-        assert!(
-            h.contains("• 7n → Wed 9 Dec — not bookable (Airbnb)"),
-            "{h}"
-        );
-        assert!(scan.day_html(d("2026-12-03")).contains("• 7n — error"));
-        assert!(
-            scan.day_html(d("2026-12-04"))
-                .contains("• 6n — not checked")
-        );
-        assert!(
-            scan.day_html(d("2026-12-21"))
-                .ends_with("The night of this day is booked.\n")
-        );
-        assert!(
-            scan.day_html(d("2026-12-05"))
-                .ends_with("No stay can start this day.\n")
-        );
         assert_eq!(weekday(d("2026-12-13")), "Sun");
         assert_eq!(day_label(d("2026-12-13")), "Sun 13 Dec");
     }

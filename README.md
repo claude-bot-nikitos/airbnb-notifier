@@ -45,12 +45,15 @@ Links with flexible dates (`date_picker_type=flexible_dates`, e.g. *a week in
 December*) work too. The bot reads the months and trip length from the link
 (weekend = 2 nights, week = 7, month = 28). For every new or returning listing
 it fetches the calendar and works out **every** bookable stay: each check-in
-day in those months, each length, with the same rules as above. A listing is
-alerted only if at least one stay fits, and the alert lists them:
+day in those months, each length, with the same rules as above. Like the
+`airbnb-scan` script, a stay must lie entirely within the months (check-out
+by the 1st of the next month). A listing is alerted only if at least one stay
+fits, and the alert describes the free nights:
 
 ```
 📅 Free stays (calendar checked just now):
-  7 nights: Dec 1–3, 11–24
+  Dec 1–16, out Dec 17: any 5–15-night stay
+  Dec 20–31, out Jan 1: 5–8-night stays, not every check-in day
 ```
 
 The button opens the first free stay. `/nights <id> 5 15` looks for any length
@@ -74,14 +77,32 @@ one listing in a month and shows the best dates:
   5–15-night stays can take ~15 minutes; the bot says how many stays and
   roughly how long once it starts. One scan runs at a time, at most 400
   quotes, and it stops early (keeping what it has) if Airbnb answers 403/429.
-- The result: for each length, the cheapest total with **every** equally
-  cheap arrival day, 💰 the cheapest total and 💚 the cheapest per night, with
-  links that open the listing with those dates and guests. `*` marks prices
-  where fees or taxes may be missing.
+- The result is a **picture** with the answer as its caption:
+  - ⭐ **Value** (lowest €/night) and 💰 **Budget** (lowest total) stays, and
+    what Value costs on top of Budget ("+€446 for 3 more nights").
+  - A **price calendar**: each check-in day's cheapest €/night (and its
+    length); booked days struck through. Green is cheap, amber is dear.
+  - **Best stay per length** on the month's timeline, with what one more night
+    adds (`+€152`), under a strip of the nights (booked ones striped).
+  - The caption repeats it with links that open Airbnb with those dates and
+    guests. `*` marks prices where fees or taxes may be missing.
+- Buttons under the picture (taps redraw it in place):
+  - **Any · 5n · 6n …** — the calendar for one length: each check-in day's
+    real total for exactly that many nights.
+  - **📅 Check-in day** — the buttons become a calendar; a day shows every
+    length from it with links and what each extra night adds.
+  - **🔢 All stays** — the check-in × nights grid as its own picture.
+  - **📤 Share** — the picture and the grid as one album with a complete
+    caption (address, guests, when prices were checked, links) and no bot
+    buttons: forward it to anyone. The picture alone (a screenshot) also
+    names the listing's address and when it was checked.
+  - **📄 CSV** — every stay with status, total, €/night and link.
+  - **🔄 Re-scan** — the same scan again.
+  Buttons work for the last 10 scans and until the bot restarts.
 - Flexible-search alerts have a **💶 Prices for these dates** button that
   runs it with the search's month, lengths and guests.
-- From the terminal: `airbnb-notifier prices <link> [--month 2026-12] [--min 5] [--max 15]`
-  also lists every quote.
+- From the terminal: `airbnb-notifier prices <link> [--month 2026-12] [--min 5] [--max 15] [--out DIR]`
+  lists every quote and saves the picture, the grid and the CSV.
 
 Prices are quoted in EUR, with the same rules as `airbnb-scan`: an explicit
 "Total" line first, else a headline price for the whole stay, else a single
@@ -211,8 +232,9 @@ airbnb-notifier user add <id>        allow a Telegram user
 airbnb-notifier user remove <id>     revoke access (their searches pause)
 airbnb-notifier user list
 airbnb-notifier selftest             live smoke test of this machine (exit code 1 on failure)
-airbnb-notifier prices <link> [--month 2026-12] [--min 5] [--max 15]
-                                     price every bookable stay of one listing
+airbnb-notifier prices <link> [--month 2026-12] [--min 5] [--max 15] [--out DIR]
+                                     price every bookable stay of one listing; saves the
+                                     picture, the grid and the CSV in DIR (default: here)
 airbnb-notifier test <url> [--pages N] [--verify]
                                      fetch a search once and print the listings: whether each
                                      is for your dates, and with --verify if it is really free

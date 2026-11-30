@@ -50,15 +50,15 @@ impl Telegram {
         finish(method, res)
     }
 
-    /// Calls a method that uploads a file: `fields` as form fields, plus
-    /// `file` = (field, file name, content type, bytes).
+    /// Calls a method that uploads files: `fields` as form fields, plus
+    /// `files` = (field, file name, content type, bytes).
     fn upload(
         &self,
         method: &str,
         fields: &[(&str, String)],
-        file: (&str, &str, &str, &[u8]),
+        files: &[(&str, &str, &str, &[u8])],
     ) -> Result<Value> {
-        let (boundary, body) = multipart(fields, file);
+        let (boundary, body) = multipart(fields, files);
         let res = self
             .agent
             .post(&self.method_url(method))
@@ -162,7 +162,7 @@ impl Telegram {
         self.upload(
             "sendPhoto",
             &fields,
-            ("photo", "prices.png", "image/png", png),
+            &[("photo", "prices.png", "image/png", png)],
         )
         .map(|_| ())
     }
@@ -190,9 +190,70 @@ impl Telegram {
         self.upload(
             "sendDocument",
             &fields,
-            ("document", file_name, mime, bytes),
+            &[("document", file_name, mime, bytes)],
         )
         .map(|_| ())
+    }
+
+    /// Replaces a photo message's picture, caption and keyboard.
+    pub fn edit_media_png(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        png: &[u8],
+        caption_html: &str,
+        kb: Option<&Keyboard>,
+    ) -> Result<()> {
+        let media = json!({
+            "type": "photo",
+            "media": "attach://photo",
+            "caption": caption_html,
+            "parse_mode": "HTML",
+        });
+        let mut fields = vec![
+            ("chat_id", chat_id.to_string()),
+            ("message_id", message_id.to_string()),
+            ("media", media.to_string()),
+        ];
+        if let Some(kb) = kb {
+            fields.push(("reply_markup", keyboard_json(kb).to_string()));
+        }
+        self.upload(
+            "editMessageMedia",
+            &fields,
+            &[("photo", "prices.png", "image/png", png)],
+        )
+        .map(|_| ())
+    }
+
+    /// Sends PNGs as one album with `caption_html` under it (albums carry
+    /// no buttons, so they forward cleanly).
+    pub fn send_album_png(&self, chat_id: i64, pngs: &[&[u8]], caption_html: &str) -> Result<()> {
+        let names: Vec<String> = (0..pngs.len()).map(|i| format!("p{i}")).collect();
+        let media: Vec<Value> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut m = json!({"type": "photo", "media": format!("attach://{name}")});
+                if i == 0 {
+                    m["caption"] = json!(caption_html);
+                    m["parse_mode"] = json!("HTML");
+                }
+                m
+            })
+            .collect();
+        let fields = [
+            ("chat_id", chat_id.to_string()),
+            ("media", Value::Array(media).to_string()),
+        ];
+        let file_names: Vec<String> = names.iter().map(|n| format!("{n}.png")).collect();
+        let files: Vec<(&str, &str, &str, &[u8])> = names
+            .iter()
+            .zip(&file_names)
+            .zip(pngs)
+            .map(|((name, file), png)| (name.as_str(), file.as_str(), "image/png", *png))
+            .collect();
+        self.upload("sendMediaGroup", &fields, &files).map(|_| ())
     }
 
     /// Replaces the caption (and keyboard) of a photo message.
@@ -269,7 +330,7 @@ impl Telegram {
 }
 
 /// A multipart/form-data body; returns (boundary, body).
-fn multipart(fields: &[(&str, String)], file: (&str, &str, &str, &[u8])) -> (String, Vec<u8>) {
+fn multipart(fields: &[(&str, String)], files: &[(&str, &str, &str, &[u8])]) -> (String, Vec<u8>) {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -284,15 +345,17 @@ fn multipart(fields: &[(&str, String)], file: (&str, &str, &str, &[u8])) -> (Str
             .as_bytes(),
         );
     }
-    let (field, file_name, mime, bytes) = file;
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{file_name}\"\r\nContent-Type: {mime}\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(bytes);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    for (field, file_name, mime, bytes) in files {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{file_name}\"\r\nContent-Type: {mime}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     (boundary, body)
 }
 

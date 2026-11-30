@@ -56,6 +56,80 @@ fn sends_messages_with_keyboard_photos_edits_and_answers() {
 }
 
 #[test]
+fn uploads_pictures_documents_and_albums() {
+    let fake = FakeTelegram::start();
+    let tg = Telegram::new(&fake.api_url(), TOKEN);
+    let kb = vec![vec![("5n".to_string(), "qv:1:5:0".to_string())]];
+    let png: &[u8] = b"\x89PNG fake picture";
+    tg.send_photo_png(5, png, "<b>cap</b>", Some(&kb)).unwrap();
+    tg.send_photo_png(5, png, "no kb", None).unwrap();
+    tg.send_document(5, "prices.csv", b"a,b\n1,2\n", "csv")
+        .unwrap();
+    tg.send_document(5, "all.png", png, "big").unwrap();
+    tg.send_document(5, "notes.bin", b"x", "other").unwrap();
+    tg.edit_caption(5, 77, "new caption", Some(&kb)).unwrap();
+    tg.edit_caption(5, 77, "no kb", None).unwrap();
+    tg.edit_media_png(5, 77, png, "redrawn", Some(&kb)).unwrap();
+    tg.edit_media_png(5, 77, png, "redrawn", None).unwrap();
+    tg.send_album_png(5, &[png, b"second"], "<i>shared</i>")
+        .unwrap();
+
+    let calls = fake.calls();
+    let methods: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(
+        methods,
+        [
+            "sendPhoto",
+            "sendPhoto",
+            "sendDocument",
+            "sendDocument",
+            "sendDocument",
+            "editMessageCaption",
+            "editMessageCaption",
+            "editMessageMedia",
+            "editMessageMedia",
+            "sendMediaGroup"
+        ]
+    );
+    let photo = &calls[0].1;
+    assert_eq!(photo["chat_id"], 5);
+    assert_eq!(photo["caption"], "<b>cap</b>");
+    assert_eq!(photo["parse_mode"], "HTML");
+    assert_eq!(photo["photo"]["content_type"], "image/png");
+    assert_eq!(photo["photo"]["size"], png.len());
+    assert_eq!(
+        photo["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+        "qv:1:5:0"
+    );
+    assert!(calls[1].1.get("reply_markup").is_none());
+    assert_eq!(calls[2].1["document"]["file_name"], "prices.csv");
+    assert_eq!(calls[2].1["document"]["content_type"], "text/csv");
+    assert_eq!(calls[3].1["document"]["content_type"], "image/png");
+    assert_eq!(
+        calls[4].1["document"]["content_type"],
+        "application/octet-stream"
+    );
+    assert_eq!(calls[5].1["caption"], "new caption");
+    assert_eq!(calls[5].1["message_id"], 77);
+    assert!(calls[6].1.get("reply_markup").is_none());
+    let media = &calls[7].1;
+    assert_eq!(media["message_id"], 77);
+    assert_eq!(media["media"]["media"], "attach://photo");
+    assert_eq!(media["media"]["caption"], "redrawn");
+    assert_eq!(media["photo"]["size"], png.len());
+    assert!(media.get("reply_markup").is_some());
+    assert!(calls[8].1.get("reply_markup").is_none());
+    let album = &calls[9].1;
+    let items = album["media"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["caption"], "<i>shared</i>");
+    assert_eq!(items[0]["parse_mode"], "HTML");
+    assert!(items[1].get("caption").is_none());
+    assert_eq!(album["p1"]["file_name"], "p1.png");
+    assert_eq!(album["p1"]["size"], 6);
+}
+
+#[test]
 fn receives_updates_and_advances_offset() {
     let fake = FakeTelegram::start();
     let tg = Telegram::new(&fake.api_url(), TOKEN);

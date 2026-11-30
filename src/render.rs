@@ -451,7 +451,7 @@ fn stats_line(scan: &Scan) -> String {
 }
 
 /// "30 Nov 2026, 19:52 UTC".
-fn checked_at(ts: i64) -> String {
+pub fn checked_at(ts: i64) -> String {
     let (y, m, d) = date_parts(ts.div_euclid(86_400));
     let secs = ts.rem_euclid(86_400);
     format!(
@@ -462,62 +462,14 @@ fn checked_at(ts: i64) -> String {
     )
 }
 
-/// A QR code of `data` on white at (x, y); returns its size (0 if the
-/// data doesn't fit a code).
-fn qr(c: &mut Canvas, x: i32, y: i32, data: &str, module: i32) -> i32 {
-    let Ok(code) = qrcode::QrCode::with_error_correction_level(data, qrcode::EcLevel::L) else {
-        return 0;
-    };
-    let n = code.width() as i32;
-    let quiet = 3;
-    let size = (n + 2 * quiet) * module;
-    c.rrect(x, y, size, size, 10, WHITE);
-    for (i, color) in code.to_colors().iter().enumerate() {
-        if *color == qrcode::Color::Dark {
-            let (cx, cy) = (i as i32 % n, i as i32 / n);
-            c.rect(
-                x + (quiet + cx) * module,
-                y + (quiet + cy) * module,
-                module,
-                module,
-                DARK,
-            );
-        }
-    }
-    size
-}
-
-/// Title, months/guests, the listing's address and when it was checked;
-/// with `code`, a QR code that opens the Value stay. Returns the y below.
-fn header(c: &mut Canvas, scan: &Scan, code: bool) -> i32 {
+/// Title, months/guests, the listing's address and when it was checked.
+/// Returns the y below.
+fn header(c: &mut Canvas, scan: &Scan) -> i32 {
     let title = scan
         .name
         .clone()
         .unwrap_or_else(|| format!("Listing {}", scan.job.listing));
-    let mut max = c.w - 2 * PAD;
-    let mut qr_bottom = 0;
-    if code {
-        let target = scan
-            .value()
-            .map(|v| scan.link(v.0, v.1))
-            .unwrap_or_else(|| scan.listing_link());
-        let module = 4;
-        let size = qrcode::QrCode::with_error_correction_level(&target, qrcode::EcLevel::L)
-            .map(|q| (q.width() as i32 + 6) * module)
-            .unwrap_or(0);
-        if size > 0 {
-            let x = c.w - PAD - size;
-            qr(c, x, PAD, &target, module);
-            let label = if scan.value().is_some() {
-                "scan: ★ Value stay"
-            } else {
-                "scan: listing"
-            };
-            c.text_c(x + size / 2, PAD + size + 24, 16.0, F::Semi, MUTED, label);
-            qr_bottom = PAD + size + 30;
-            max -= size + 28;
-        }
-    }
+    let max = c.w - 2 * PAD;
     let lines = wrap(&title, F::Bold, 38.0, max);
     let mut y = PAD + 2;
     for (i, line) in lines.iter().take(2).enumerate() {
@@ -578,7 +530,7 @@ fn header(c: &mut Canvas, scan: &Scan, code: bool) -> i32 {
             &ellipsize(&format!("⚠ {why}"), F::Regular, 20.0, max),
         );
     }
-    y.max(qr_bottom)
+    y
 }
 
 /// The answer first: Value and Budget (or one card when one stay is both).
@@ -1067,7 +1019,7 @@ pub fn overview_png(scan: &Scan, view: &View) -> Vec<u8> {
     let months = scan.job.flex.months.len() as i32;
     let lengths = (scan.job.flex.max_nights - scan.job.flex.min_nights + 1) as i32;
     let mut c = Canvas::new(W, 900 + months * 760 + lengths * 42);
-    let mut y = header(&mut c, scan, true);
+    let mut y = header(&mut c, scan);
     y = cards(&mut c, scan, y + 24);
     y = calendar(&mut c, scan, view, y + 56);
     let unused = unused_free_nights(scan);
@@ -1156,7 +1108,7 @@ pub fn matrix_png(scan: &Scan) -> Vec<u8> {
     .expect("non-empty")
         + 2 * PAD;
     let mut c = Canvas::new(width, 420 + (row_h + gap_h) * days.len() as i32 + 160);
-    let mut y = header(&mut c, scan, false);
+    let mut y = header(&mut c, scan);
     y += 54;
     c.text(PAD, y, 26.0, F::Semi, ACCENT, what);
     y += 44;
@@ -1288,6 +1240,80 @@ mod tests {
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(png_size(&png), (200, 40));
         assert_eq!(png_size(b"short"), (0, 0));
+    }
+
+    /// Every view and edge of the overview and grid renders.
+    #[test]
+    fn renders_every_view() {
+        use crate::prices::Quote;
+        use crate::prices::tests::sample_scan;
+        let day = |s: &str| airbnb::day_number(s).unwrap();
+        let scan = sample_scan();
+        let views = [
+            View::default(),
+            View {
+                nights: Some(5),
+                day: None,
+            },
+            View {
+                nights: None,
+                day: Some(day("2026-12-01")),
+            },
+            View {
+                nights: Some(7),
+                day: Some(day("2026-12-01")),
+            },
+        ];
+        for v in &views {
+            let png = overview_png(&scan, v);
+            assert_eq!(png_size(&png).0, W as u32);
+        }
+        // Long title, stopped, no calendar, Dec–Jan with a stay across the
+        // new year, a past day, a single length that is Budget and Value.
+        let mut odd = scan.clone();
+        odd.name = Some("A very long listing title that needs more than two lines to be shown in full on the picture".into());
+        odd.stopped = Some("stopped early: price: HTTP 429".into());
+        odd.unfiltered = true;
+        odd.today = day("2026-12-02");
+        odd.job.flex = airbnb::Flex {
+            months: vec![(2026, 12), (2027, 1)],
+            min_nights: 5,
+            max_nights: 5,
+        };
+        odd.quotes = vec![
+            (
+                day("2026-12-30"),
+                5,
+                Quote::Total {
+                    eur: 12_345.0,
+                    exact: true,
+                },
+            ),
+            (
+                day("2026-12-10"),
+                5,
+                Quote::Total {
+                    eur: 13_000.0,
+                    exact: false,
+                },
+            ),
+        ];
+        odd.planned = odd.quotes.iter().map(|(d, n, _)| (*d, *n)).collect();
+        odd.nights.insert(day("2027-01-20"), true);
+        for v in &views {
+            overview_png(&odd, v);
+        }
+        matrix_png(&odd);
+        assert_eq!(stay_dates(day("2026-12-30"), 5), "30 Dec–4 Jan");
+        assert_eq!(stay_arrow(day("2026-12-30"), 5), "Wed 30 Dec → Mon 4 Jan");
+        assert_eq!(checked_at(1_796_068_320), "30 Nov 2026, 19:52 UTC");
+        // Nothing priced or bookable at all.
+        let mut none = scan.clone();
+        none.quotes.clear();
+        none.planned.clear();
+        overview_png(&none, &View::default());
+        let grid = matrix_png(&none);
+        assert!(png_size(&grid).1 > 300);
     }
 
     #[test]

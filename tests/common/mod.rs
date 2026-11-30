@@ -84,7 +84,7 @@ impl Request {
                     let text = String::from_utf8_lossy(content).to_string();
                     serde_json::from_str::<Value>(&text)
                         .ok()
-                        .filter(|v| v.is_number() || v.is_object())
+                        .filter(|v| v.is_number() || v.is_object() || v.is_array())
                         .unwrap_or(Value::String(text))
                 }
             };

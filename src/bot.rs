@@ -46,6 +46,15 @@ pub trait Api: Send + Sync {
         caption_html: &str,
         kb: Option<&Keyboard>,
     ) -> Result<()>;
+    fn edit_media_png(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        png: &[u8],
+        caption_html: &str,
+        kb: Option<&Keyboard>,
+    ) -> Result<()>;
+    fn send_album_png(&self, chat_id: i64, pngs: &[&[u8]], caption_html: &str) -> Result<()>;
 }
 
 impl Api for Telegram {
@@ -93,6 +102,19 @@ impl Api for Telegram {
         kb: Option<&Keyboard>,
     ) -> Result<()> {
         Telegram::edit_caption(self, chat_id, message_id, caption_html, kb)
+    }
+    fn edit_media_png(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        png: &[u8],
+        caption_html: &str,
+        kb: Option<&Keyboard>,
+    ) -> Result<()> {
+        Telegram::edit_media_png(self, chat_id, message_id, png, caption_html, kb)
+    }
+    fn send_album_png(&self, chat_id: i64, pngs: &[&[u8]], caption_html: &str) -> Result<()> {
+        Telegram::send_album_png(self, chat_id, pngs, caption_html)
     }
 }
 
@@ -701,18 +723,20 @@ impl<A: Api + 'static> Bot<A> {
         if data.starts_with("pr:") {
             return self.prices_button(chat_id, data);
         }
-        if ["pd:", "pb:", "pm:", "pv:"]
-            .iter()
-            .any(|p| data.starts_with(p))
-            || data == "px"
-        {
-            return crate::price_view::on_button(
+        if data.starts_with('q') {
+            return match crate::price_view::on_button(
                 &*self.api,
                 chat_id,
                 message_id,
                 &self.scans,
                 data,
-            );
+            ) {
+                crate::price_view::Action::Toast(t) => t,
+                crate::price_view::Action::Rescan(job) => {
+                    self.start_prices(chat_id, job);
+                    "Getting prices…".into()
+                }
+            };
         }
         let Some((action, id)) = data.split_once(':') else {
             return String::new();
@@ -864,6 +888,10 @@ pub mod tests {
         pub uploads: Mutex<Vec<(i64, String, usize, String)>>,
         /// Caption edits: (chat, message, caption).
         pub captions: Mutex<Vec<(i64, i64, String)>>,
+        /// Picture replacements: (chat, message, PNG size, caption).
+        pub media_edits: Mutex<Vec<(i64, i64, usize, String)>>,
+        /// Albums: (chat, PNG sizes, caption).
+        pub albums: Mutex<Vec<(i64, Vec<usize>, String)>>,
         /// Every call fails, like Telegram being down.
         pub fail_all: bool,
     }
@@ -974,6 +1002,39 @@ pub mod tests {
                 .lock()
                 .unwrap()
                 .push((chat_id, message_id, caption.to_string()));
+            Ok(())
+        }
+        fn edit_media_png(
+            &self,
+            chat_id: i64,
+            message_id: i64,
+            png: &[u8],
+            caption: &str,
+            kb: Option<&Keyboard>,
+        ) -> Result<()> {
+            if self.fail_photos || self.fail_all {
+                return Err(anyhow::anyhow!("bad photo"));
+            }
+            if let Some(kb) = kb {
+                self.keyboards.lock().unwrap().push(kb.clone());
+            }
+            self.media_edits.lock().unwrap().push((
+                chat_id,
+                message_id,
+                png.len(),
+                caption.to_string(),
+            ));
+            Ok(())
+        }
+        fn send_album_png(&self, chat_id: i64, pngs: &[&[u8]], caption: &str) -> Result<()> {
+            if self.fail_photos || self.fail_all {
+                return Err(anyhow::anyhow!("bad album"));
+            }
+            self.albums.lock().unwrap().push((
+                chat_id,
+                pngs.iter().map(|p| p.len()).collect(),
+                caption.to_string(),
+            ));
             Ok(())
         }
     }
