@@ -330,3 +330,71 @@ fn selftest_reports_an_unreadable_searches_file() {
     // Falls back to the sample search so Airbnb access is still tested.
     assert!(out.contains("(sample: Lisbon)"), "{out}");
 }
+
+#[test]
+fn prices_command() {
+    let (cfg, airbnb, _tg) = selftest_setup("prices");
+    airbnb.booked.lock().unwrap().insert(9);
+    let out = run(
+        &cfg,
+        &[
+            "prices",
+            "https://www.airbnb.es/rooms/3?adults=2",
+            "--month",
+            "2030-02",
+            "--min",
+            "3",
+            "--max",
+            "4",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("Listing 3 on www.airbnb.es: Feb 2030 · 3–4 nights, 2 adults"),
+        "{text}"
+    );
+    assert!(text.contains("Prices: Flat 3 & terrace"), "{text}");
+    assert!(text.contains("Quoted 56 of 56 possible stays"), "{text}");
+    assert!(
+        text.contains("2030-02-01 → 2030-02-04 (3n): €359.00"),
+        "{text}"
+    );
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("56 bookable stays to price")
+    );
+    // A listing whose calendar is fully booked; bad arguments.
+    let text = ok(
+        &cfg,
+        &[
+            "prices", "9", "--month", "2030-02", "--min", "3", "--max", "3",
+        ],
+    );
+    assert!(text.contains("No bookable stay of these lengths"), "{text}");
+    assert!(
+        fails(&cfg, &["prices", "https://www.airbnb.es/s/x/homes"])
+            .contains("not an Airbnb listing")
+    );
+    // Unavailable / error lines in the per-stay list.
+    *airbnb.calendar_down.lock().unwrap() = true;
+    let text = ok(
+        &cfg,
+        &[
+            "prices", "9", "--month", "2030-02", "--min", "27", "--max", "28",
+        ],
+    );
+    assert!(
+        text.contains("(28n): unavailable: Those dates are not available"),
+        "{text}"
+    );
+    *airbnb.quotes_fail_with.lock().unwrap() = Some(429);
+    let text = ok(
+        &cfg,
+        &[
+            "prices", "3", "--month", "2030-02", "--min", "28", "--max", "28",
+        ],
+    );
+    assert!(text.contains("(28n): error: price: HTTP 429"), "{text}");
+}

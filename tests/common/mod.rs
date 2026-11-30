@@ -271,6 +271,11 @@ pub struct FakeAirbnb {
     pub calendar_down: Arc<Mutex<bool>>,
     /// Single booked days per listing ("YYYY-MM-DD").
     pub booked_days: Arc<Mutex<std::collections::HashMap<u64, HashSet<String>>>>,
+    /// The price-quote query id Airbnb currently accepts (rotate to test
+    /// the lookup of a new one).
+    pub pdp_hash: Arc<Mutex<String>>,
+    /// Answer price quotes with this status (e.g. 429) instead.
+    pub quotes_fail_with: Arc<Mutex<Option<u16>>>,
     /// When set, every request gets this status code.
     pub fail_with: Arc<Mutex<Option<u16>>>,
 }
@@ -283,6 +288,8 @@ impl FakeAirbnb {
         let fail_with = Arc::new(Mutex::new(None));
         let calendar_down = Arc::new(Mutex::new(false));
         let booked_days = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let pdp_hash = Arc::new(Mutex::new(DEFAULT_PDP_HASH.to_string()));
+        let quotes_fail_with = Arc::new(Mutex::new(None));
         let server = {
             let (listings, other_dates, booked, fail_with, calendar_down, booked_days) = (
                 listings.clone(),
@@ -292,6 +299,7 @@ impl FakeAirbnb {
                 calendar_down.clone(),
                 booked_days.clone(),
             );
+            let (pdp_hash, quotes_fail_with) = (pdp_hash.clone(), quotes_fail_with.clone());
             MockServer::start(move |req| {
                 if let Some(code) = *fail_with.lock().unwrap() {
                     return Response::status(code, "blocked");
@@ -301,6 +309,43 @@ impl FakeAirbnb {
                         return Response::status(500, "oops");
                     }
                     return calendar(req, &booked.lock().unwrap(), &booked_days.lock().unwrap());
+                }
+                if let Some(rest) = req.target.strip_prefix("/api/v3/StaysPdpSections/") {
+                    if let Some(code) = *quotes_fail_with.lock().unwrap() {
+                        return Response::status(code, "slow down");
+                    }
+                    let hash = rest.split('?').next().unwrap_or("");
+                    if hash != *pdp_hash.lock().unwrap() {
+                        return Response::status(
+                            404,
+                            r#"{"errors":[{"message":"PersistedQueryNotFound"}]}"#,
+                        );
+                    }
+                    return quote(req, &booked.lock().unwrap(), &booked_days.lock().unwrap());
+                }
+                if req.target == "/" {
+                    return Response::html(
+                        "<html><script src=\"https://a0.muscache.com/airbnb/static/packages/web/en/frontend/airmetro/browser/asyncRequire.ab12.js\"></script></html>",
+                    );
+                }
+                if req.target.contains("/asyncRequire.") {
+                    return Response::html(
+                        r#"x={"a":"common/frontend/other.js","b":"en/frontend/gp-stays-pdp-route/routes/PdpPlatformRoute.cd34.js"}"#,
+                    );
+                }
+                if req.target.contains("/PdpPlatformRoute.") {
+                    return Response::html(format!(
+                        "a={{name:'Other',type:'query',operationId:'{}'}};b={{name:'StaysPdpSections',type:'query',operationId:'{}'}}",
+                        "0".repeat(64),
+                        pdp_hash.lock().unwrap()
+                    ));
+                }
+                if let Some(id) = req.target.strip_prefix("/rooms/") {
+                    let id = id.split('?').next().unwrap_or("");
+                    return Response::html(format!(
+                        "<html><head><meta property=\"og:title\" content=\"Flat {id} &amp; terrace\"></head>\
+                         <script>window.c={{\"api_config\":{{\"key\":\"{FAKE_API_KEY}\"}}}}</script></html>"
+                    ));
                 }
                 let all = listings.lock().unwrap().clone();
                 let pages = all.len().div_ceil(per_page).max(1);
@@ -335,7 +380,18 @@ impl FakeAirbnb {
             fail_with,
             calendar_down,
             booked_days,
+            pdp_hash,
+            quotes_fail_with,
         }
+    }
+
+    /// Price-quote requests (StaysPdpSections).
+    pub fn quote_requests(&self) -> Vec<Request> {
+        self.server
+            .requests()
+            .into_iter()
+            .filter(|r| r.target.starts_with("/api/v3/StaysPdpSections/"))
+            .collect()
     }
 
     /// Requests for search pages (not the calendar API).
@@ -568,5 +624,71 @@ pub fn calendar(
     }
     Response::json(
         json!({"data": {"merlin": {"pdpAvailabilityCalendar": {"calendarMonths": months}}}}),
+    )
+}
+
+/// The price-quote query id the bot starts with.
+pub const DEFAULT_PDP_HASH: &str =
+    "14623240152ebb78334527fc8c97b63c0c37729df8d1e7abeec6a0aa57dbf4f9";
+
+/// Nightly price of a listing in the fake: €(100 + id % 100).
+pub fn nightly(id: u64) -> u64 {
+    100 + id % 100
+}
+
+/// Fake StaysPdpSections: the listing page's price box for the requested
+/// stay. Total = nights × nightly + €50 cleaning; booked stays get
+/// Airbnb's unavailability message. Requires the page's API key.
+pub fn quote(
+    req: &Request,
+    booked: &HashSet<u64>,
+    booked_days: &std::collections::HashMap<u64, HashSet<String>>,
+) -> Response {
+    if req.header("X-Airbnb-Api-Key") != Some(FAKE_API_KEY) {
+        return Response::status(403, "bad key");
+    }
+    let body = req.json();
+    let v = &body["variables"];
+    let stay_listing = base64::engine::general_purpose::STANDARD
+        .decode(v["id"].as_str().unwrap())
+        .unwrap();
+    let id: u64 = String::from_utf8(stay_listing).unwrap()["StayListing:".len()..]
+        .parse()
+        .unwrap();
+    let (a, b) = (
+        v["pdpSectionsRequest"]["checkIn"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        v["pdpSectionsRequest"]["checkOut"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    );
+    let day = |s: &str| airbnb_notifier::airbnb::day_number(s).unwrap();
+    let nights = day(&b) - day(&a);
+    let no_days = HashSet::new();
+    let off = booked_days.get(&id).unwrap_or(&no_days);
+    let taken = booked.contains(&id)
+        || (day(&a)..day(&b)).any(|d| off.contains(&airbnb_notifier::airbnb::date_string(d)));
+    let section = if taken {
+        json!({"localizedUnavailabilityMessage": "Those dates are not available"})
+    } else {
+        let rent = nightly(id) * nights as u64;
+        json!({"structuredDisplayPrice": {
+            "primaryLine": {"price": format!("€{}", rent + 50), "qualifier": format!("for {nights} nights")},
+            "explanationData": {"priceDetails": [
+                {"items": [
+                    {"description": format!("{nights} nights x €{}.00", nightly(id)), "priceString": format!("€{rent}.00")},
+                    {"description": "Cleaning fee", "priceString": "€50.00"}
+                ]},
+                {"items": [{"description": "Total", "priceString": format!("€{},00", rent + 50).replace(",00", ".00")}]}
+            ]}
+        }})
+    };
+    Response::json(
+        json!({"data": {"presentation": {"stayProductDetailPage": {"sections": {
+            "sections": [{"sectionId": "OTHER"}, {"sectionId": "BOOK_IT_SIDEBAR", "section": section}]
+        }}}}}),
     )
 }

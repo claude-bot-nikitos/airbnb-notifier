@@ -78,6 +78,7 @@ pub enum Outcome {
     },
     New {
         chat_id: i64,
+        id: u32,
         name: String,
         url: String,
         alerts: Vec<Alert>,
@@ -208,6 +209,7 @@ pub fn apply(store: &mut Store, id: u32, result: Result<Scan>, checks: &Checks) 
         // Upgraded from an older version: re-baseline without alerts.
         return Outcome::New {
             chat_id: s.chat_id,
+            id,
             name: s.name.clone(),
             url: s.url.clone(),
             alerts: vec![],
@@ -262,6 +264,7 @@ pub fn apply(store: &mut Store, id: u32, result: Result<Scan>, checks: &Checks) 
     }
     Outcome::New {
         chat_id: s.chat_id,
+        id,
         name: s.name.clone(),
         url: s.url.clone(),
         alerts,
@@ -334,11 +337,18 @@ fn alert_link(search_url: &str, alert: &Alert) -> String {
     airbnb::listing_url_for(search_url, alert.listing.id, stay.as_ref())
 }
 
-fn notify(api: &dyn Api, chat_id: i64, name: &str, url: &str, alerts: &[Alert]) {
+fn notify(api: &dyn Api, chat_id: i64, id: u32, name: &str, url: &str, alerts: &[Alert]) {
     for a in alerts.iter().take(MAX_MESSAGES_PER_CHECK) {
         let caption = listing_caption(name, url, a);
         // A big button: the fastest way to the booking page on a phone.
-        let kb = vec![vec![("🔗 Open in Airbnb".to_string(), alert_link(url, a))]];
+        let mut kb = vec![vec![("🔗 Open in Airbnb".to_string(), alert_link(url, a))]];
+        if !a.windows.is_empty() {
+            // Flexible searches: compare prices of all the free stays.
+            kb.push(vec![(
+                "💶 Prices for these dates".to_string(),
+                format!("pr:{id}:{}", a.listing.id),
+            )]);
+        }
         let sent_photo = match &a.listing.picture {
             Some(p) => api.send_photo(chat_id, p, &caption, Some(&kb)).is_ok(),
             None => false,
@@ -400,6 +410,7 @@ pub fn report(api: &dyn Api, outcome: &Outcome) {
         }
         Outcome::New {
             chat_id,
+            id,
             name,
             url,
             alerts,
@@ -408,7 +419,7 @@ pub fn report(api: &dyn Api, outcome: &Outcome) {
             if let Some(n) = notice {
                 say(*chat_id, n);
             }
-            notify(api, *chat_id, name, url, alerts)
+            notify(api, *chat_id, *id, name, url, alerts)
         }
         Outcome::Failed {
             chat_id,
@@ -444,7 +455,7 @@ pub fn report(api: &dyn Api, outcome: &Outcome) {
             if let Some(n) = notice {
                 say(*chat_id, n);
             }
-            notify(api, *chat_id, name, url, alerts);
+            notify(api, *chat_id, *id, name, url, alerts);
         }
     }
 }
@@ -859,6 +870,7 @@ mod tests {
             &api,
             &Outcome::New {
                 chat_id: 5,
+                id: 1,
                 name: "L".into(),
                 url: DATED.into(),
                 alerts,
@@ -916,6 +928,7 @@ mod tests {
         without_photo.picture = None;
         let new = Outcome::New {
             chat_id: 5,
+            id: 1,
             name: "L".into(),
             url: DATED.into(),
             alerts: vec![
@@ -968,6 +981,7 @@ mod tests {
         report(&down, &new);
         let many = Outcome::New {
             chat_id: 5,
+            id: 1,
             name: "L".into(),
             url: "u".into(),
             alerts: (1..=11).map(|i| alert(listing(i), false, None)).collect(),
@@ -1315,6 +1329,7 @@ mod tests {
         for o in [
             Outcome::New {
                 chat_id: 5,
+                id: 1,
                 name: "P".into(),
                 url: FLEX.into(),
                 alerts: vec![],

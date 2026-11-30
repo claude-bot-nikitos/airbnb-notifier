@@ -47,6 +47,24 @@ pub fn jitter(n: u64) -> u64 {
     nanos % n
 }
 
+/// Plain text from Telegram HTML (for the terminal): tags dropped, entities decoded.
+pub fn strip_html(html: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
 /// Escapes text for Telegram's HTML parse mode.
 pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;")

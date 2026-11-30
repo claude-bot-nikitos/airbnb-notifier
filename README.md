@@ -57,6 +57,36 @@ The button opens the first free stay. `/nights <id> 5 15` looks for any length
 from 5 to 15 nights instead, and `/nights <id> default` goes back to the link's.
 `/nights` is set per search, like `/every`.
 
+### Prices for one listing: `/prices`
+
+`/prices <listing link> [month] [min] [max]` prices every bookable stay of
+one listing in a month and shows the best dates:
+
+```
+/prices https://www.airbnb.es/rooms/123?adults=4&children=1 2026-12 5 15
+```
+
+- The month is `2026-12` or `december`/`dec`. Without one, the link's
+  check-in month is used, else this month (next month after the 20th).
+  Lengths default to 5–15 nights. Guests come from the link.
+- The calendar first removes stays that can't be booked. Each remaining stay
+  then gets a live quote from Airbnb, one every few seconds. A month of
+  5–15-night stays can take ~15 minutes; the bot says how many stays and
+  roughly how long once it starts. One scan runs at a time, at most 400
+  quotes, and it stops early (keeping what it has) if Airbnb answers 403/429.
+- The result: for each length, the cheapest total with **every** equally
+  cheap arrival day, 💰 the cheapest total and 💚 the cheapest per night, with
+  links that open the listing with those dates and guests. `*` marks prices
+  where fees or taxes may be missing.
+- Flexible-search alerts have a **💶 Prices for these dates** button that
+  runs it with the search's month, lengths and guests.
+- From the terminal: `airbnb-notifier prices <link> [--month 2026-12] [--min 5] [--max 15]`
+  also lists every quote.
+
+Prices are quoted in EUR, with the same rules as `airbnb-scan`: an explicit
+"Total" line first, else a headline price for the whole stay, else a single
+"N nights × €X" subtotal (marked `*`).
+
 Each alert has a **🔗 Open in Airbnb** button that opens the listing with your
 dates and guests filled in.
 
@@ -77,6 +107,7 @@ short links. It follows short links until it reaches the search URL.
 | `/every <id> <minutes>` | how often to check this search (2–1440, or `default`) |
 | `/nights <id> <min> [max]` | flexible searches: stay lengths to look for (1–60, or `default`) |
 | `/test <id>` | every result of the search right now: 🟢 free · 🔴 listed but booked · ⚪ other dates only |
+| `/prices <link> [month] [min] [max]` | price every free stay of one listing, best dates per length |
 | `/selftest` | check that Airbnb access and calendar checks work from the Pi |
 | `/rename <id> <name>` | rename a search |
 | `/pause <id>`, `/resume <id>`, `/delete <id>` | same actions as the buttons |
@@ -180,6 +211,8 @@ airbnb-notifier user add <id>        allow a Telegram user
 airbnb-notifier user remove <id>     revoke access (their searches pause)
 airbnb-notifier user list
 airbnb-notifier selftest             live smoke test of this machine (exit code 1 on failure)
+airbnb-notifier prices <link> [--month 2026-12] [--min 5] [--max 15]
+                                     price every bookable stay of one listing
 airbnb-notifier test <url> [--pages N] [--verify]
                                      fetch a search once and print the listings: whether each
                                      is for your dates, and with --verify if it is really free
@@ -314,6 +347,9 @@ cargo test --target aarch64-unknown-linux-musl
   up counts as "new". Narrow searches (map area, price, dates) avoid this.
 - Returning listings are detected only when every result page is read
   (`max_pages` is high enough), and only after 30 minutes away.
+- `/prices` uses the listing page's internal price API. Airbnb changes its
+  query id from time to time; the bot then finds the new one in Airbnb's web
+  app code and retries. If that fails, the scan reports the error.
 - The calendar check uses Airbnb's internal API. If Airbnb changes it, alerts
   keep coming but say "couldn't confirm". `airbnb-notifier test <url> --verify`
   shows whether checks work.

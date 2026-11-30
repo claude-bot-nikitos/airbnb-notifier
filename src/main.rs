@@ -40,6 +40,21 @@ enum Command {
     /// Live smoke test: config, Telegram, data file, and each saved search
     /// against the real Airbnb (search page + calendar check)
     Selftest,
+    /// Price every bookable stay of one listing in a month, like /prices
+    Prices {
+        /// Listing link (…/rooms/123?adults=2…) or id
+        listing: String,
+        /// Month: 2026-12 or december (default: the link's check-in month,
+        /// else this month, or next month after the 20th)
+        #[arg(long)]
+        month: Option<String>,
+        /// Shortest stay, nights
+        #[arg(long, default_value_t = 5)]
+        min: u32,
+        /// Longest stay, nights
+        #[arg(long, default_value_t = 15)]
+        max: u32,
+    },
     /// Manage who may use the bot
     User {
         #[command(subcommand)]
@@ -95,6 +110,21 @@ fn real_main() -> Result<()> {
             app::user(&cli.config, action, out)
         }
         Command::Test { url, pages, verify } => app::test(&cli.config, &url, pages, verify, out),
+        Command::Prices {
+            listing,
+            month,
+            min,
+            max,
+        } => {
+            let (min, max) = (min.to_string(), max.to_string());
+            let mut args = vec![listing.as_str()];
+            if let Some(m) = &month {
+                args.push(m);
+            }
+            args.push(&min);
+            args.push(&max);
+            app::prices(&cli.config, &args, out)
+        }
         Command::Selftest => {
             if !app::selftest(&cli.config, out)? {
                 std::process::exit(1);

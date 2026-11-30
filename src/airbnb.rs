@@ -72,6 +72,11 @@ pub enum Verdict {
 /// Public web key of airbnb.com, used if none is found in a fetched page.
 const FALLBACK_API_KEY: &str = "d306zoyjsyarp7ifhu67rjxn52tv0t20";
 /// Persisted query id of the listing availability calendar.
+/// Persisted query id of the listing page sections, which carry price
+/// quotes. Airbnb rotates it; `refresh_pdp_hash` finds the current one.
+const PDP_QUERY_HASH: &str = "14623240152ebb78334527fc8c97b63c0c37729df8d1e7abeec6a0aa57dbf4f9";
+/// Where the web app's code is served from (for finding the current id).
+const STATIC_HOST: &str = "https://a0.muscache.com";
 const CALENDAR_QUERY_HASH: &str =
     "8f08e03c7bd16fcad3c92a3592c19a8b559a0d0855a84028d1163d4733ed9ade";
 
@@ -108,6 +113,73 @@ pub struct Fetcher {
     page_delay: Duration,
     /// Web API key seen in the latest search page.
     api_key: std::sync::Mutex<Option<String>>,
+    /// Current price-quote query id.
+    pdp_hash: std::sync::Mutex<String>,
+}
+
+/// Who is travelling; read from a listing or search link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Guests {
+    pub adults: u32,
+    pub children: u32,
+    pub infants: u32,
+    pub pets: u32,
+}
+
+impl Guests {
+    /// `adults`, `children`, `infants`, `pets` (or `guests` minus children).
+    pub fn from_url(url: &str) -> Guests {
+        let u = Url::parse(url).ok();
+        let get = |k: &str| -> Option<u32> {
+            u.as_ref()?
+                .query_pairs()
+                .find(|(q, _)| q == k)
+                .and_then(|(_, v)| v.parse().ok())
+        };
+        let children = get("children").unwrap_or(0);
+        let adults = get("adults")
+            .or_else(|| get("guests").map(|g| g.saturating_sub(children)))
+            .unwrap_or(1)
+            .max(1);
+        Guests {
+            adults,
+            children,
+            infants: get("infants").unwrap_or(0),
+            pets: get("pets").unwrap_or(0),
+        }
+    }
+
+    /// "4 adults, 1 child, 1 infant".
+    pub fn label(&self) -> String {
+        let part = |n: u32, one: &str, many: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            n => Some(format!("{n} {many}")),
+        };
+        [
+            part(self.adults, "adult", "adults"),
+            part(self.children, "child", "children"),
+            part(self.infants, "infant", "infants"),
+            part(self.pets, "pet", "pets"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+
+    /// Link to book `stay` of listing `id` on `host` for these guests.
+    pub fn booking_url(&self, host: &str, id: u64, stay: &(String, String)) -> String {
+        let mut u = Url::parse(&format!("https://{host}/rooms/{id}")).expect("valid url");
+        u.query_pairs_mut()
+            .append_pair("check_in", &stay.0)
+            .append_pair("check_out", &stay.1)
+            .append_pair("adults", &self.adults.to_string())
+            .append_pair("children", &self.children.to_string())
+            .append_pair("infants", &self.infants.to_string())
+            .append_pair("pets", &self.pets.to_string());
+        u.to_string()
+    }
 }
 
 impl Fetcher {
@@ -134,6 +206,7 @@ impl Fetcher {
             origin: None,
             page_delay: Duration::from_millis(1500),
             api_key: std::sync::Mutex::new(None),
+            pdp_hash: std::sync::Mutex::new(PDP_QUERY_HASH.to_string()),
         })
     }
 
@@ -282,6 +355,155 @@ impl Fetcher {
             Ok(json) => judge_calendar(&json, &stay.0, &stay.1),
             Err(e) => Verdict::Unknown(format!("{e:#}")),
         }
+    }
+
+    /// Base URL for API calls: the origin override, or `https://{host}`.
+    fn api_base(&self, host: &str) -> Result<Url> {
+        match &self.origin {
+            Some(o) => Ok(o.clone()),
+            None => Ok(Url::parse(&format!("https://{host}"))?),
+        }
+    }
+
+    fn api_key(&self) -> String {
+        self.api_key
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| FALLBACK_API_KEY.to_string())
+    }
+
+    /// Opens the listing page: remembers its API key and returns the
+    /// listing's name, if the page shows one.
+    pub fn listing_page(&self, host: &str, id: u64) -> Result<Option<String>> {
+        let mut u = self.api_base(host)?;
+        u.set_path(&format!("/rooms/{id}"));
+        let (_, html) = self.with_rotation(|a| Self::get_html(a, u.as_str()))?;
+        if let Some(key) = find_api_key(&html) {
+            *self.api_key.lock().unwrap() = Some(key);
+        }
+        Ok(og_title(&html))
+    }
+
+    /// Asks Airbnb what booking `stay` would cost (the listing page's price
+    /// box). If Airbnb rejects the query id, the current one is looked up
+    /// once and the request repeated.
+    pub fn quote(
+        &self,
+        host: &str,
+        id: u64,
+        stay: &(String, String),
+        guests: &Guests,
+    ) -> Result<Value> {
+        match self.quote_once(host, id, stay, guests) {
+            Err(QuoteFailure::StaleQuery(why)) => {
+                let fresh = self
+                    .refresh_pdp_hash()
+                    .map_err(|e| anyhow!("{why}; finding the current query id failed: {e:#}"))?;
+                log::info!("price query id changed to {fresh}");
+                *self.pdp_hash.lock().unwrap() = fresh;
+                match self.quote_once(host, id, stay, guests) {
+                    Ok(v) => Ok(v),
+                    Err(QuoteFailure::StaleQuery(why)) | Err(QuoteFailure::Other(why)) => {
+                        Err(anyhow!("{why}"))
+                    }
+                }
+            }
+            Err(QuoteFailure::Other(why)) => Err(anyhow!("{why}")),
+            Ok(v) => Ok(v),
+        }
+    }
+
+    fn quote_once(
+        &self,
+        host: &str,
+        id: u64,
+        stay: &(String, String),
+        guests: &Guests,
+    ) -> Result<Value, QuoteFailure> {
+        let hash = self.pdp_hash.lock().unwrap().clone();
+        let mut u = self
+            .api_base(host)
+            .map_err(|e| QuoteFailure::Other(format!("{e:#}")))?;
+        u.set_path(&format!("/api/v3/StaysPdpSections/{hash}"));
+        u.query_pairs_mut()
+            .append_pair("operationName", "StaysPdpSections")
+            .append_pair("locale", "en")
+            .append_pair("currency", "EUR");
+        let body = pdp_request(id, stay, guests, &hash);
+        let key = self.api_key();
+        let referer = format!("https://{host}/rooms/{id}");
+        let result = self.with_rotation(|agent| {
+            let resp = agent
+                .post(u.as_str())
+                .set("Accept", "application/json")
+                .set("X-Airbnb-Api-Key", &key)
+                .set("X-Airbnb-Operation-Id", "StaysPdpSections")
+                .set("X-Airbnb-GraphQL-Platform", "web")
+                .set("X-Airbnb-GraphQL-Platform-Client", "minimalist-niobe")
+                .set("X-Airbnb-Supports-Airlock-V2", "true")
+                .set("X-CSRF-Without-Token", "1")
+                .set("Referer", &referer)
+                .send_json(body.clone());
+            match resp {
+                Ok(r) => Ok(Ok(r.into_json::<Value>()?)),
+                // Not worth another proxy: the request itself is outdated.
+                Err(ureq::Error::Status(code @ (400 | 404), _)) => Ok(Err(code)),
+                Err(ureq::Error::Status(code, _)) => Err(anyhow!("price: HTTP {code}")),
+                Err(ureq::Error::Transport(t)) => Err(anyhow!("price: network error: {t}")),
+            }
+        });
+        match result {
+            Ok(Ok(json)) => {
+                if json
+                    .pointer("/data/presentation")
+                    .is_some_and(|p| !p.is_null())
+                {
+                    return Ok(json);
+                }
+                let msg = json
+                    .pointer("/errors/0/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("empty response")
+                    .to_string();
+                Err(QuoteFailure::StaleQuery(format!("price: {msg}")))
+            }
+            Ok(Err(code)) => Err(QuoteFailure::StaleQuery(format!("price: HTTP {code}"))),
+            Err(e) => Err(QuoteFailure::Other(format!("{e:#}"))),
+        }
+    }
+
+    /// Finds the current price-quote query id in Airbnb's web app code:
+    /// home page → loader bundle → listing-page chunk → operationId.
+    pub fn refresh_pdp_hash(&self) -> Result<String> {
+        let home = match &self.origin {
+            Some(o) => o.to_string(),
+            // airbnb.com may answer with a regional hand-off page; .ca does not.
+            None => "https://www.airbnb.ca/".to_string(),
+        };
+        let statics = match &self.origin {
+            Some(o) => o.as_str().trim_end_matches('/').to_string(),
+            None => STATIC_HOST.to_string(),
+        };
+        let get = |url: &str| {
+            self.with_rotation(|a| Self::get_html(a, url))
+                .map(|(_, b)| b)
+        };
+        let page = get(&home)?;
+        let bundle = find_asset(&page, "/frontend/airmetro/browser/asyncRequire.")
+            .ok_or_else(|| anyhow!("loader bundle not found"))?;
+        let bundle_url = match bundle.strip_prefix(STATIC_HOST) {
+            Some(path) => format!("{statics}{path}"),
+            None => bundle,
+        };
+        let loader = get(&bundle_url)?;
+        let chunk = find_relative_asset(
+            &loader,
+            "frontend/gp-stays-pdp-route/routes/PdpPlatformRoute",
+        )
+        .ok_or_else(|| anyhow!("listing page chunk not found"))?;
+        let code = get(&format!("{statics}/airbnb/static/packages/web/{chunk}"))?;
+        operation_id(&code, "StaysPdpSections").ok_or_else(|| anyhow!("query id not found"))
     }
 
     /// Every stay of a flexible search that the listing's calendar allows:
@@ -640,6 +862,121 @@ pub fn stays_summary(stays: &[(i64, u32)], max_lines: usize) -> Vec<String> {
         out.push(format!("…and {} more lengths", total - max_lines));
     }
     out
+}
+
+enum QuoteFailure {
+    /// Airbnb no longer accepts the query id.
+    StaleQuery(String),
+    Other(String),
+}
+
+/// The listing page request that carries the price box for `stay`.
+fn pdp_request(id: u64, stay: &(String, String), g: &Guests, hash: &str) -> Value {
+    let b64 = |p: &str| base64::engine::general_purpose::STANDARD.encode(format!("{p}:{id}"));
+    let impression = format!(
+        "p3_{}_{:015}",
+        crate::util::now_ts() * 1000 + crate::util::jitter(1000) as i64,
+        crate::util::jitter(1_000_000_000_000_000)
+    );
+    serde_json::json!({
+        "operationName": "StaysPdpSections",
+        "variables": {
+            "id": b64("StayListing"),
+            "demandStayListingId": b64("DemandStayListing"),
+            "pdpSectionsRequest": {
+                "adults": g.adults.to_string(),
+                "children": g.children.to_string(),
+                "infants": g.infants.to_string(),
+                "pets": g.pets,
+                "layouts": ["SIDEBAR", "SINGLE_COLUMN"],
+                "sectionIds": ["BOOK_IT_FLOATING_FOOTER", "POLICIES_DEFAULT", "BOOK_IT_SIDEBAR",
+                               "BOOK_IT_NAV", "BOOK_IT_CALENDAR_SHEET", "CANCELLATION_POLICY_PICKER_MODAL"],
+                "checkIn": stay.0,
+                "checkOut": stay.1,
+                "p3ImpressionId": impression,
+                "bypassTargetings": false,
+                "hostPreview": false,
+                "preview": false,
+                "privateBooking": false,
+                "staysBookingMigrationEnabled": false,
+                "useNewSectionWrapperApi": false,
+                "logPricingViewEvent": true
+            },
+            "p3ImpressionId": impression,
+            "includePdpLayoutPipelineInputs": false,
+            "dateRange": {"startDate": stay.0, "endDate": stay.1},
+            "guestCounts": {"numberOfAdults": g.adults},
+            "numberOfChildren": g.children,
+            "numberOfInfants": g.infants,
+            "numberOfPets": g.pets,
+            "includePdpMigrationBookItNavFragment": true,
+            "includeGpBookItFragment": true,
+            "includePdpMigrationBookItFloatingFooterFragment": true,
+            "includePdpMigrationBookItSidebarFragment": true,
+            "includePdpMigrationBookItCalendarSheetFragment": true,
+            "includePdpMigrationPropertyAvailableRoomsFragment": false,
+            "includeGpPropertyAvailableRoomsFragment": false,
+            "includePdpOffers": false
+        },
+        "extensions": {"persistedQuery": {"version": 1, "sha256Hash": hash}}
+    })
+}
+
+/// An absolute `…js` URL in `text` that contains `marker`.
+fn find_asset(text: &str, marker: &str) -> Option<String> {
+    let at = text.find(marker)?;
+    let start = text[..at].rfind("https://")?;
+    let end = at + text[at..].find(".js")? + 3;
+    let url = &text[start..end];
+    (!url.contains(['"', '\'', ' ', '<', '>'])).then(|| url.to_string())
+}
+
+/// A quoted relative `…js` path in `text` that contains `marker`, e.g.
+/// `"en/frontend/…/PdpPlatformRoute.abc.js"`.
+fn find_relative_asset(text: &str, marker: &str) -> Option<String> {
+    let at = text.find(marker)?;
+    let start = text[..at].rfind(['"', '\''])? + 1;
+    let end = at + text[at..].find(".js")? + 3;
+    let path = &text[start..end];
+    (!path.contains(['"', '\'', ' ', '<', '>', '\\'])).then(|| path.to_string())
+}
+
+/// The 64-hex `operationId` declared next to `name:'<name>'` in app code.
+fn operation_id(code: &str, name: &str) -> Option<String> {
+    for quote in ['\'', '"'] {
+        let marker = format!("name:{quote}{name}{quote}");
+        let mut rest = code;
+        while let Some(at) = rest.find(&marker) {
+            let after = &rest[at + marker.len()..];
+            let window = &after[..after.len().min(200)];
+            if let Some(op) = window.find("operationId:") {
+                let id: String = window[op + 13..].chars().take(64).collect();
+                if id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Some(id);
+                }
+            }
+            rest = after;
+        }
+    }
+    None
+}
+
+/// `<meta property="og:title" content="…">`, lightly unescaped.
+fn og_title(html: &str) -> Option<String> {
+    let at = html.find("property=\"og:title\"")?;
+    let tag_start = html[..at].rfind('<')?;
+    let tag = &html[tag_start..tag_start + html[tag_start..].find('>')?];
+    let c = tag.find("content=\"")? + 9;
+    let value = &tag[c..c + tag[c..].find('"')?];
+    let value = value
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">");
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 /// The page embeds the web API key as `"api_config":{"key":"…"`.
@@ -1852,5 +2189,81 @@ mod flexible_tests {
             listing_url_for(fixed, 1, Some(&stay)),
             "https://www.airbnb.com/rooms/1?adults=2&check_in=2026-12-03&check_out=2026-12-10"
         );
+    }
+
+    #[test]
+    fn guests() {
+        let g = Guests::from_url("https://x/?adults=4&children=1&infants=1&pets=2");
+        assert_eq!(g.label(), "4 adults, 1 child, 1 infant, 2 pets");
+        assert_eq!(Guests::from_url("https://x/?guests=5&children=2").adults, 3);
+        assert_eq!(Guests::from_url("nonsense").label(), "1 adult");
+        assert_eq!(Guests::from_url("https://x/?adults=0").adults, 1);
+        let stay = ("2026-12-01".to_string(), "2026-12-06".to_string());
+        assert_eq!(
+            g.booking_url("www.airbnb.es", 7, &stay),
+            "https://www.airbnb.es/rooms/7?check_in=2026-12-01&check_out=2026-12-06&adults=4&children=1&infants=1&pets=2"
+        );
+    }
+
+    #[test]
+    fn finds_the_current_price_query_id() {
+        let home = r#"<script src="https://a0.muscache.com/airbnb/static/packages/web/en/frontend/airmetro/browser/asyncRequire.ab12.js"></script>"#;
+        assert_eq!(
+            find_asset(home, "/frontend/airmetro/browser/asyncRequire.").unwrap(),
+            "https://a0.muscache.com/airbnb/static/packages/web/en/frontend/airmetro/browser/asyncRequire.ab12.js"
+        );
+        assert!(find_asset("no bundle here", "/asyncRequire.").is_none());
+        let loader = r#"{"a":"common/x.js","b":'es-ES/frontend/gp-stays-pdp-route/routes/PdpPlatformRoute.cd34.js'}"#;
+        assert_eq!(
+            find_relative_asset(
+                loader,
+                "frontend/gp-stays-pdp-route/routes/PdpPlatformRoute"
+            )
+            .unwrap(),
+            "es-ES/frontend/gp-stays-pdp-route/routes/PdpPlatformRoute.cd34.js"
+        );
+        let hash = "a".repeat(64);
+        let code = format!(
+            "x={{name:'StaysPdpSections',type:'query',operationId:'short'}};y={{name:\"StaysPdpSections\",type:\"query\",operationId:\"{hash}\"}}"
+        );
+        assert_eq!(operation_id(&code, "StaysPdpSections").unwrap(), hash);
+        assert!(operation_id("name:'StaysPdpSections'", "StaysPdpSections").is_none());
+        assert!(operation_id(&code, "Other").is_none());
+    }
+
+    #[test]
+    fn listing_titles() {
+        assert_eq!(
+            og_title(r#"<meta property="og:title" content="Loft &amp; terrace &#39;Sol&#39;">"#)
+                .unwrap(),
+            "Loft & terrace 'Sol'"
+        );
+        assert_eq!(og_title(r#"<meta property="og:title" content="  ">"#), None);
+        assert_eq!(og_title("<title>x</title>"), None);
+    }
+
+    #[test]
+    fn price_request_shape() {
+        let g = Guests::from_url("https://x/?adults=4&children=1&infants=1");
+        let stay = ("2026-12-01".to_string(), "2026-12-06".to_string());
+        let r = pdp_request(42, &stay, &g, "HASH");
+        let v = &r["variables"];
+        let decode = |s: &Value| {
+            String::from_utf8(
+                base64::engine::general_purpose::STANDARD
+                    .decode(s.as_str().unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(decode(&v["id"]), "StayListing:42");
+        assert_eq!(decode(&v["demandStayListingId"]), "DemandStayListing:42");
+        assert_eq!(v["pdpSectionsRequest"]["adults"], "4");
+        assert_eq!(v["pdpSectionsRequest"]["children"], "1");
+        assert_eq!(v["pdpSectionsRequest"]["checkIn"], "2026-12-01");
+        assert_eq!(v["dateRange"]["endDate"], "2026-12-06");
+        assert_eq!(v["numberOfInfants"], 1);
+        assert_eq!(r["extensions"]["persistedQuery"]["sha256Hash"], "HASH");
+        assert!(v["p3ImpressionId"].as_str().unwrap().starts_with("p3_"));
     }
 }

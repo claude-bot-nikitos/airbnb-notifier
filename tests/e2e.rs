@@ -718,3 +718,110 @@ fn upgrading_keeps_searches_and_explains_flexible_ones() {
     tg.wait_message(mark, ME, "every 3 min");
     bot.stop();
 }
+
+#[test]
+fn prices_from_the_chat() {
+    let dir = temp_dir("prices");
+    let tg = FakeTelegram::start();
+    let airbnb = FakeAirbnb::start(&[1], 10);
+    let config = write_config(&dir, &tg, &airbnb);
+    let bot = Running::start(&config);
+    let (y, m, name) = next_month();
+    let mon = &[
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][m as usize - 1];
+
+    // A listing link with guests, month and lengths.
+    let mark = tg.calls().len();
+    tg.user_says(
+        ME,
+        &format!("/prices https://www.airbnb.es/rooms/77?adults=3&children=1 {y:04}-{m:02} 6 7"),
+    );
+    tg.wait_message(mark, ME, "⏳ Getting prices for listing 77");
+    // 6–7 nights for every day of the month, all free.
+    let days_in_month = (1..=31u32)
+        .filter(|d| airbnb_notifier::airbnb::parse_date(&format!("{y:04}-{m:02}-{d:02}")).is_some())
+        .filter(|d| {
+            airbnb_notifier::airbnb::date_string(
+                airbnb_notifier::airbnb::day_number(&format!("{y:04}-{m:02}-01")).unwrap()
+                    + *d as i64
+                    - 1,
+            ) == format!("{y:04}-{m:02}-{d:02}")
+        })
+        .count();
+    tg.wait_message(
+        mark,
+        ME,
+        &format!("📋 {} bookable stays to price, about", days_in_month * 2),
+    );
+    let result = tg.wait_message(mark, ME, "💶 <b>Prices: Flat 77 &amp; terrace</b>");
+    let body = text(&result);
+    assert!(
+        body.contains(&format!("{mon} {y} · 6–7 nights · 3 adults, 1 child")),
+        "{body}"
+    );
+    let six = 6 * common::nightly(77) + 50;
+    assert!(body.contains(&format!("— <b>{}</b>", euros(six))), "{body}");
+    assert!(body.contains("💰 Cheapest total"), "{body}");
+    assert!(
+        body.contains("https://www.airbnb.es/rooms/77?check_in="),
+        "{body}"
+    );
+
+    // Bad arguments are explained.
+    let mark = tg.calls().len();
+    tg.user_says(ME, "/prices");
+    tg.wait_message(mark, ME, "Usage: /prices");
+
+    // The 💶 button on a flexible alert prices that listing for the search's
+    // month and lengths.
+    let link = format!(
+        "https://www.airbnb.com/s/Barcelona/homes?adults=2&date_picker_type=flexible_dates\
+         &flexible_trip_dates%5B%5D={name}&flexible_trip_lengths%5B%5D=weekend_trip"
+    );
+    let mark = tg.calls().len();
+    tg.user_says(ME, &link);
+    tg.wait_message(mark, ME, "is live");
+    airbnb.add(5);
+    let mark = tg.calls().len();
+    tg.user_says(ME, "/check");
+    let (_, photo) = tg.wait_for(mark, "photo for 5", |m, b| {
+        m == "sendPhoto" && text(b).contains("/rooms/5")
+    });
+    let rows = photo["reply_markup"]["inline_keyboard"].as_array().unwrap();
+    assert_eq!(rows[1][0]["text"], "💶 Prices for these dates");
+    let data = rows[1][0]["callback_data"].as_str().unwrap().to_string();
+    assert_eq!(data, "pr:1:5");
+    let mark = tg.calls().len();
+    tg.user_taps(ME, &data);
+    tg.wait_for(mark, "toast", |m, b| {
+        m == "answerCallbackQuery" && b["text"] == "Getting prices…"
+    });
+    let result = tg.wait_message(mark, ME, "💶 <b>Prices: Flat 5 &amp; terrace</b>");
+    let body = text(&result);
+    assert!(
+        body.contains(&format!("{mon} {y} · 2 nights · 2 adults")),
+        "{body}"
+    );
+    assert!(body.contains(&euros(2 * common::nightly(5) + 50)), "{body}");
+    // A tap on a search that is gone.
+    let mark = tg.calls().len();
+    tg.user_taps(ME, "pr:9:5");
+    tg.wait_for(mark, "toast", |m, b| {
+        m == "answerCallbackQuery" && b["text"] == "That search no longer exists"
+    });
+    bot.stop();
+}
+
+/// "€1,112" as the report formats amounts.
+fn euros(v: u64) -> String {
+    let d = v.to_string();
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("€{out}")
+}

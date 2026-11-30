@@ -157,6 +157,7 @@ impl Telegram {
                 {"command": "list", "description": "Your searches"},
                 {"command": "check", "description": "Check all searches now"},
                 {"command": "selftest", "description": "Test Airbnb access and calendar checks"},
+                {"command": "prices", "description": "Price every free stay of one listing"},
                 {"command": "help", "description": "How to use the bot"},
             ]}),
         )

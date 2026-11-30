@@ -123,6 +123,49 @@ pub fn test(path: &Path, url: &str, pages: u32, verify: bool, out: &mut dyn Writ
     Ok(())
 }
 
+/// `/prices` from the terminal: `args` as in the chat command.
+pub fn prices(path: &Path, args: &[&str], out: &mut dyn Write) -> Result<()> {
+    let cfg = Config::load(path)?;
+    let fetcher = fetcher(&cfg)?;
+    let job = crate::prices::job_from_args(args, crate::util::today())
+        .map_err(|e| anyhow!(crate::util::strip_html(&e)))?;
+    writeln!(
+        out,
+        "Listing {} on {}: {}, {}. One quote every few seconds…",
+        job.listing,
+        job.host,
+        airbnb::flex_label(&job.flex),
+        job.guests.label()
+    )?;
+    let mut plan = |n: usize| {
+        let _ = writeln!(
+            std::io::stderr(),
+            "{n} bookable stays to price, about {} min…",
+            (n * crate::prices::SECS_PER_QUOTE).div_ceil(60)
+        );
+    };
+    let scan = crate::prices::run(
+        &fetcher,
+        &job,
+        crate::util::today(),
+        crate::prices::MAX_QUOTES,
+        &mut plan,
+    );
+    writeln!(out, "{}", crate::util::strip_html(&scan.html()))?;
+    for (d, n, q) in &scan.quotes {
+        let stay = (airbnb::date_string(*d), airbnb::date_string(*d + *n as i64));
+        let status = match q {
+            crate::prices::Quote::Total { eur, exact } => {
+                format!("€{eur:.2}{}", if *exact { "" } else { "*" })
+            }
+            crate::prices::Quote::Unavailable(w) => format!("unavailable: {w}"),
+            crate::prices::Quote::Error(e) => format!("error: {e}"),
+        };
+        writeln!(out, "  {} → {} ({n}n): {status}", stay.0, stay.1)?;
+    }
+    Ok(())
+}
+
 /// Live smoke test of this machine's setup. Returns whether nothing failed.
 pub fn selftest(path: &Path, out: &mut dyn Write) -> Result<bool> {
     let mut checks = Vec::new();

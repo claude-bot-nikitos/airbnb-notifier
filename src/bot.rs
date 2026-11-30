@@ -59,6 +59,8 @@ for your dates, after checking its calendar — or when a place that was booked 
 /test <i>id</i> — show every result now: free / booked / other dates\n\
 /nights <i>id</i> <i>min</i> <i>max</i> — flexible searches: stay lengths to look for (e.g. /nights 1 5 15)\n\
 /selftest — check that Airbnb access and calendar checks work\n\
+/prices <i>listing link</i> [<i>month</i>] [<i>min</i>] [<i>max</i>] — price every free stay of one listing \
+(e.g. /prices https://www.airbnb.es/rooms/123?adults=2 2026-12 5 15)\n\
 /rename <i>id</i> <i>name</i>, /pause <i>id</i>, /resume <i>id</i>, /delete <i>id</i>\n\n\
 You can have as many searches as you like.";
 
@@ -72,9 +74,11 @@ pub struct Bot<A: Api> {
     pending_rename: HashMap<i64, u32>,
     /// Last config that loaded; used if the file is broken by a hand edit.
     last_config: Option<Config>,
+    /// Set while a `/prices` scan runs (one at a time).
+    prices_busy: Arc<std::sync::atomic::AtomicBool>,
 }
 
-impl<A: Api> Bot<A> {
+impl<A: Api + 'static> Bot<A> {
     pub fn new(
         api: Arc<A>,
         store: Arc<Mutex<Store>>,
@@ -90,6 +94,7 @@ impl<A: Api> Bot<A> {
             config_path,
             pending_rename: HashMap::new(),
             last_config: None,
+            prices_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -173,6 +178,13 @@ impl<A: Api> Bot<A> {
                 "list" => self.list(chat_id),
                 "check" => self.check_now(chat_id),
                 "selftest" => self.selftest(chat_id),
+                "prices" => {
+                    let parts: Vec<&str> = args.split_whitespace().collect();
+                    match crate::prices::job_from_args(&parts, crate::util::today()) {
+                        Ok(job) => self.start_prices(chat_id, job),
+                        Err(e) => self.say(chat_id, &e),
+                    }
+                }
                 "test" => match id_arg() {
                     Some(id) => self.test_search(chat_id, id),
                     None => self.say(chat_id, "Usage: /test <i>id</i> (see /list)"),
@@ -543,7 +555,102 @@ impl<A: Api> Bot<A> {
     }
 
     /// Handles an inline button; returns the short toast shown to the user.
+    /// Runs a price scan in the background and sends the result to `chat_id`.
+    fn start_prices(&self, chat_id: i64, job: crate::prices::Job) {
+        use std::sync::atomic::Ordering;
+        if self.prices_busy.swap(true, Ordering::SeqCst) {
+            self.say(
+                chat_id,
+                "⏳ A price scan is already running. Try again when its result arrives.",
+            );
+            return;
+        }
+        self.say(
+            chat_id,
+            &format!(
+                "⏳ Getting prices for listing {} — {}, {}. Reading its calendar…",
+                job.listing,
+                esc(&crate::airbnb::flex_label(&job.flex)),
+                esc(&job.guests.label())
+            ),
+        );
+        let (api, fetcher, busy) = (
+            self.api.clone(),
+            self.fetcher.clone(),
+            self.prices_busy.clone(),
+        );
+        std::thread::spawn(move || {
+            log::info!("prices: scanning listing {}", job.listing);
+            let mut plan = |n: usize| {
+                if n == 0 {
+                    return;
+                }
+                let minutes = (n * crate::prices::SECS_PER_QUOTE).div_ceil(60);
+                let text = format!(
+                    "📋 {n} bookable stays to price, about {minutes} min. The result comes here."
+                );
+                if let Err(e) = api.send(chat_id, &text, None) {
+                    log::error!("send to {chat_id} failed: {e:#}");
+                }
+            };
+            let scan = crate::prices::run(
+                &fetcher,
+                &job,
+                crate::util::today(),
+                crate::prices::MAX_QUOTES,
+                &mut plan,
+            );
+            if let Err(e) = api.send(chat_id, &scan.html(), None) {
+                log::error!("send to {chat_id} failed: {e:#}");
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// 💶 on a flexible-search alert: prices for that listing with the
+    /// search's months, stay lengths and guests.
+    fn prices_button(&self, chat_id: i64, data: &str) -> String {
+        let mut it = data.split(':').skip(1);
+        let (Some(Ok(sid)), Some(Ok(lid))) = (
+            it.next().map(str::parse::<u32>),
+            it.next().map(str::parse::<u64>),
+        ) else {
+            return String::new();
+        };
+        let search = self
+            .store
+            .lock()
+            .unwrap()
+            .for_chat(chat_id)
+            .into_iter()
+            .find(|s| s.id == sid)
+            .cloned();
+        let Some(s) = search else {
+            return "That search no longer exists".into();
+        };
+        let Some(flex) = s.flex(crate::util::today()) else {
+            return "Not a flexible search".into();
+        };
+        let host = url::Url::parse(&s.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| "www.airbnb.com".into());
+        self.start_prices(
+            chat_id,
+            crate::prices::Job {
+                host,
+                listing: lid,
+                flex,
+                guests: crate::airbnb::Guests::from_url(&s.url),
+            },
+        );
+        "Getting prices…".into()
+    }
+
     fn on_button(&mut self, chat_id: i64, message_id: i64, data: &str) -> String {
+        if data.starts_with("pr:") {
+            return self.prices_button(chat_id, data);
+        }
         let Some((action, id)) = data.split_once(':') else {
             return String::new();
         };
@@ -1139,5 +1246,27 @@ pub mod tests {
         bot.handle(msg("/nights 1 default", 7));
         assert!(last_sent(&bot).contains("· 7 nights"));
         assert_eq!(bot.store.lock().unwrap().all()[0].nights, None);
+    }
+
+    #[test]
+    fn prices_one_scan_at_a_time() {
+        let (mut bot, _rx) = setup("prices-busy");
+        bot.prices_busy
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        bot.handle(msg("/prices 123", 7));
+        assert!(
+            last_sent(&bot).contains("already running"),
+            "{}",
+            last_sent(&bot)
+        );
+        bot.handle(msg("/prices nope", 7));
+        assert!(last_sent(&bot).contains("Usage: /prices"));
+        // Buttons for fixed-date searches or junk do nothing.
+        bot.handle(msg(
+            "https://www.airbnb.com/s/Rome/homes?checkin=2026-12-01&checkout=2026-12-05",
+            7,
+        ));
+        assert_eq!(bot.prices_button(7, "pr:1:5"), "Not a flexible search");
+        assert_eq!(bot.prices_button(7, "pr:x"), "");
     }
 }
